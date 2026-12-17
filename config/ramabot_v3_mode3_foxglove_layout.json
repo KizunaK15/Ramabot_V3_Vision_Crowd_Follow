@@ -53,7 +53,9 @@
       "followTf": "base_footprint",
       "scene": {
         "backgroundColor": "#12151c",
-        "enableStats": false
+        "enableStats": false,
+        "meshUpAxis": "z_up",
+        "ignoreColladaUpAxis": false
       },
       "transforms": {
         "showLabel": true,

@@ -1,7 +1,5 @@
 <?xml version="1.0"?>
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro">
-
-  <!-- FRAME LOGIS 2D RPLIDAR A2M8 (100% IDENTIK DENGAN KALIBRASI PRODUKSI: base_footprint -> (-0.075, 0, 0.241), rpy=(0, pi, pi)) -->
   <joint name="laser_joint" type="fixed">
     <parent link="chassis" />
     <child link="laser_frame" />
@@ -9,50 +7,16 @@
   </joint>
   <link name="laser_frame">
     <collision><geometry><cylinder radius="0.038" length="0.041" /></geometry></collision>
-    <xacro:inertial_cylinder mass="0.19" length="0.041" radius="0.038">
-      <origin xyz="0 0 0" rpy="0 0 0" />
-    </xacro:inertial_cylinder>
-  </link>
-
-  <!-- MESH VISUAL CAD 3D RPLIDAR A2M8 -->
-  <joint name="rplidar_visual_joint" type="fixed">
-    <parent link="base_footprint" />
-    <child link="rplidar_visual_link" />
-    <origin xyz="0.0 0.0 0.245" rpy="0 0 0" />
-  </joint>
-  <link name="rplidar_visual_link">
-    <visual>
-      <geometry><mesh filename="package://rama_navigation/meshes/rplidar_a2m8.stl" /></geometry>
-      <material name="rama_dark" />
-    </visual>
-  </link>
-
-  <!-- MESH VISUAL CAD 3D BRAKET & UNITREE 4D LIDAR L1 PM -->
-  <joint name="l1_bracket_visual_joint" type="fixed">
-    <parent link="base_footprint" />
-    <child link="l1_bracket_visual_link" />
-    <origin xyz="0.0751 0.0 1.495" rpy="0 0 0" />
-  </joint>
-  <link name="l1_bracket_visual_link">
-    <visual>
-      <geometry><mesh filename="package://rama_navigation/meshes/l1_bracket.stl" /></geometry>
-      <material name="rama_white" />
-    </visual>
+    <xacro:inertial_cylinder mass="0.19" length="0.041" radius="0.038"><origin xyz="0 0 0" rpy="0 0 0" /></xacro:inertial_cylinder>
   </link>
 
   <joint name="unilidar_visual_joint" type="fixed">
-    <parent link="l1_bracket_visual_link" />
+    <parent link="chassis" />
     <child link="unilidar_visual_link" />
-    <origin xyz="0.0 0.0 0.075" rpy="0 1.57079632679 0" />
+    <origin xyz="0.40 0.0 1.44" rpy="0 -1.5707963 3.1415927" />
   </joint>
-  <link name="unilidar_visual_link">
-    <visual>
-      <geometry><mesh filename="package://rama_navigation/meshes/unitree_l1_4d.stl" /></geometry>
-      <material name="rama_dark" />
-    </visual>
-  </link>
+  <link name="unilidar_visual_link" />
 
-  <!-- FRAME LOGIS 4D UNITREE L1 & IMU (100% IDENTIK DENGAN KALIBRASI PRODUKSI: base_footprint -> (0.05, 0, 1.535), rpy=(-1.5276, -0.3755, -1.5866)) -->
   <joint name="unilidar_joint" type="fixed">
     <parent link="chassis" />
     <child link="unilidar_lidar" />
@@ -66,32 +30,4 @@
     <origin xyz="0 0 0" rpy="0 0 0" />
   </joint>
   <link name="unilidar_imu" />
-
-  <!-- MESH VISUAL CAD INTEL REALSENSE D435 & BRAKET BAWAH KEPALA (Mode 3; tanpa menyentuh TF camera_link) -->
-  <xacro:if value="$(arg show_d435_visual)">
-    <joint name="d435_bracket_visual_joint" type="fixed">
-      <parent link="base_footprint" />
-      <child link="d435_bracket_visual_link" />
-      <origin xyz="0.0960 0.0 1.2495" rpy="0 0 0" />
-    </joint>
-    <link name="d435_bracket_visual_link">
-      <visual>
-        <geometry><mesh filename="package://rama_navigation/meshes/d435_bracket.stl" /></geometry>
-        <material name="rama_white" />
-      </visual>
-    </link>
-
-    <joint name="d435_body_visual_joint" type="fixed">
-      <parent link="d435_bracket_visual_link" />
-      <child link="d435_body_visual_link" />
-      <origin xyz="0.0 0.0 0.0" rpy="0 0 0" />
-    </joint>
-    <link name="d435_body_visual_link">
-      <visual>
-        <geometry><mesh filename="package://rama_navigation/meshes/d435_camera.stl" /></geometry>
-        <material name="rama_steel" />
-      </visual>
-    </link>
-  </xacro:if>
-
 </robot>

@@ -3,7 +3,6 @@
 
     <xacro:include filename="inertial_macros.xacro" />
 
-    <!-- Parameter kinematika produksi (TIDAK DIUBAH agar 100% kompatibel dengan kalibrasi aktif) -->
     <xacro:property name="chassis_length"   value="0.55" />
     <xacro:property name="chassis_width"    value="0.50" />
     <xacro:property name="chassis_height"   value="0.126" />
@@ -18,142 +17,53 @@
     <xacro:property name="caster_wheel_radius"      value="0.01" />
     <xacro:property name="caster_wheel_mass"        value="0.01" />
     <xacro:property name="caster_wheel_offset_z"    value="${wheel_offset_z - wheel_radius + caster_wheel_radius + 0.002}" />
-    <xacro:property name="slot_style"               value="$(arg base_slot_style)" />
 
-    <!-- Palet Material Fisik RAMA 3.0 (RAMABOT V3) -->
-    <material name="rama_blue">
-        <color rgba="0.11 0.24 0.66 1.0" />
-    </material>
-    <material name="rama_white">
-        <color rgba="0.93 0.94 0.95 1.0" />
-    </material>
-    <material name="rama_steel">
-        <color rgba="0.76 0.79 0.82 1.0" />
-    </material>
-    <material name="rama_dark">
-        <color rgba="0.14 0.15 0.17 1.0" />
-    </material>
-    <material name="rama_caster">
-        <color rgba="0.22 0.23 0.25 1.0" />
-    </material>
-    <material name="rama_motor">
-        <color rgba="0.35 0.37 0.40 1.0" />
-    </material>
-    <material name="rama_red">
-        <color rgba="0.86 0.12 0.12 1.0" />
-    </material>
     <material name="white"><color rgba="1 1 1 1" /></material>
+    <material name="orange"><color rgba="1 0.3 0.1 1" /></material>
     <material name="blue"><color rgba="0.11 0.24 0.66 1" /></material>
-    <material name="black"><color rgba="0.10 0.11 0.13 1" /></material>
+    <material name="black"><color rgba="0.14 0.15 0.17 1" /></material>
     <material name="red"><color rgba="0.86 0.12 0.12 1" /></material>
 
-    <!-- 1. BASE_FOOTPRINT LINK (Root URDF tepat di bidang lantai Z = 0) -->
+    <!-- BASE_FOOTPRINT LINK (Root URDF di permukaan lantai Z = 0) -->
     <link name="base_footprint" />
 
-    <!-- 2. BASE_LINK (Tinggi poros roda = 0.075 m; IDENTIK dengan sistem produksi) -->
+    <!-- BASE_LINK (Identik dengan URDF cadangan: xyz="0 0 0.075" rpy="0 0 0") -->
+    <!-- Membawa 1 mesh COLLADA .dae terpadu (Z_UP, multi-material, 4D LiDAR & D435 menghadap +X depan) -->
     <joint name="base_footprint_joint" type="fixed">
         <parent link="base_footprint" />
         <child link="base_link" />
         <origin xyz="0 0 0.075" rpy="0 0 0" />
     </joint>
-    <link name="base_link" />
 
-    <!-- 3. CHASSIS LINK (Origin IDENTIK xyz="-0.35 0 0.02" dari base_link -> (-0.35, 0, 0.095) di base_footprint) -->
-    <!-- Seluruh mesh CAD berada pada koordinat base_footprint, sehingga visual digeser (+0.35, 0, -0.095) -->
+    <link name="base_link">
+        <visual>
+            <origin xyz="0 0 -0.075" rpy="0 0 0" />
+            <geometry>
+                <mesh filename="package://rama_navigation/meshes/ramabot_v3_body.dae" />
+            </geometry>
+        </visual>
+    </link>
+
+    <!-- CHASSIS LINK (Identik 100% dengan URDF cadangan sebagai induk TF sensor) -->
     <joint name="chassis_joint" type="fixed">
         <parent link="base_link" />
         <child link="chassis" />
-        <origin xyz="${-wheel_offset_x} 0 ${-wheel_offset_z}" rpy="0 0 0" />
+        <origin xyz="${-wheel_offset_x} 0 ${-wheel_offset_z}" />
     </joint>
 
     <link name="chassis">
-        <visual>
-            <origin xyz="0.35 0 -0.095" rpy="0 0 0" />
-            <geometry>
-                <xacro:if value="${slot_style == 'solid'}">
-                    <mesh filename="package://rama_navigation/meshes/base_body_blue_solid.stl" />
-                </xacro:if>
-                <xacro:unless value="${slot_style == 'solid'}">
-                    <mesh filename="package://rama_navigation/meshes/base_body_blue.stl" />
-                </xacro:unless>
-            </geometry>
-            <material name="rama_blue" />
-        </visual>
         <collision>
             <origin xyz="0.35 0 0.6525" rpy="0 0 0" />
             <geometry>
                 <box size="0.570 0.500 1.495" />
             </geometry>
         </collision>
-        <inertial>
-            <origin xyz="0.35 0 0.525" rpy="0 0 0" />
-            <mass value="${chassis_mass}" />
-            <inertia ixx="3.82" ixy="0.0" ixz="0.0" iyy="4.73" iyz="0.0" izz="1.37" />
-        </inertial>
+        <xacro:inertial_box mass="${chassis_mass}" x="${chassis_length}" y="${chassis_width}" z="${chassis_height}">
+            <origin xyz="${chassis_length/2} 0 ${chassis_height/2}" rpy="0 0 0" />
+        </xacro:inertial_box>
     </link>
 
-    <!-- SUB-VISUAL CAD: Kompartemen Atas Elektronika (Putih), Nampan 3 Tingkat, Motor Internal, Caster 4x, E-Stop -->
-    <joint name="head_cover_visual_joint" type="fixed">
-        <parent link="base_footprint" />
-        <child link="head_cover_visual_link" />
-        <origin xyz="0 0 0" rpy="0 0 0" />
-    </joint>
-    <link name="head_cover_visual_link">
-        <visual>
-            <geometry><mesh filename="package://rama_navigation/meshes/head_cover_white.stl" /></geometry>
-            <material name="rama_white" />
-        </visual>
-    </link>
-
-    <joint name="trays_visual_joint" type="fixed">
-        <parent link="base_footprint" />
-        <child link="trays_visual_link" />
-        <origin xyz="0 0 0" rpy="0 0 0" />
-    </joint>
-    <link name="trays_visual_link">
-        <visual>
-            <geometry><mesh filename="package://rama_navigation/meshes/trays_3tier.stl" /></geometry>
-            <material name="rama_steel" />
-        </visual>
-    </link>
-
-    <joint name="motors_visual_joint" type="fixed">
-        <parent link="base_footprint" />
-        <child link="motors_visual_link" />
-        <origin xyz="0 0 0" rpy="0 0 0" />
-    </joint>
-    <link name="motors_visual_link">
-        <visual>
-            <geometry><mesh filename="package://rama_navigation/meshes/motors_pg45.stl" /></geometry>
-            <material name="rama_motor" />
-        </visual>
-    </link>
-
-    <joint name="casters_visual_joint" type="fixed">
-        <parent link="base_footprint" />
-        <child link="casters_visual_link" />
-        <origin xyz="0 0 0" rpy="0 0 0" />
-    </joint>
-    <link name="casters_visual_link">
-        <visual>
-            <geometry><mesh filename="package://rama_navigation/meshes/casters_4x.stl" /></geometry>
-            <material name="rama_caster" />
-        </visual>
-    </link>
-
-    <joint name="estop_visual_joint" type="fixed">
-        <parent link="base_footprint" />
-        <child link="estop_visual_link" />
-        <origin xyz="0 0 0" rpy="0 0 0" />
-    </joint>
-    <link name="estop_visual_link">
-        <visual>
-            <geometry><mesh filename="package://rama_navigation/meshes/estop_top.stl" /></geometry>
-            <material name="rama_red" />
-        </visual>
-    </link>
-
-    <!-- 4. RODA PENGGERAK KIRI & KANAN (Nama joint & axis 100% IDENTIK dengan mapping_odom_bridge.py) -->
+    <!-- LEFT WHEEL LINK (Joint & axis identik 100% dengan URDF cadangan & mapping_odom_bridge.py) -->
     <joint name="left_wheel_joint" type="continuous">
         <parent link="base_link" />
         <child link="left_wheel" />
@@ -163,14 +73,12 @@
 
     <link name="left_wheel">
         <visual>
-            <origin xyz="0 0 -0.005" rpy="${pi/2} 0 0" />
+            <origin xyz="0 0 0" rpy="0 0 0" />
             <geometry>
-                <mesh filename="package://rama_navigation/meshes/wheel_left.stl" />
+                <mesh filename="package://rama_navigation/meshes/wheel_left.dae" />
             </geometry>
-            <material name="rama_dark" />
         </visual>
         <collision>
-            <origin xyz="0 0 -0.005" rpy="0 0 0" />
             <geometry>
                 <cylinder radius="${wheel_radius}" length="${wheel_thickness}" />
             </geometry>
@@ -180,6 +88,7 @@
         </xacro:inertial_cylinder>
     </link>
 
+    <!-- RIGHT WHEEL LINK (Joint & axis identik 100% dengan URDF cadangan & mapping_odom_bridge.py) -->
     <joint name="right_wheel_joint" type="continuous">
         <parent link="base_link" />
         <child link="right_wheel" />
@@ -189,14 +98,12 @@
 
     <link name="right_wheel">
         <visual>
-            <origin xyz="0 0 -0.005" rpy="${-pi/2} 0 0" />
+            <origin xyz="0 0 0" rpy="0 0 0" />
             <geometry>
-                <mesh filename="package://rama_navigation/meshes/wheel_right.stl" />
+                <mesh filename="package://rama_navigation/meshes/wheel_right.dae" />
             </geometry>
-            <material name="rama_dark" />
         </visual>
         <collision>
-            <origin xyz="0 0 -0.005" rpy="0 0 0" />
             <geometry>
                 <cylinder radius="${wheel_radius}" length="${wheel_thickness}" />
             </geometry>
@@ -206,7 +113,7 @@
         </xacro:inertial_cylinder>
     </link>
 
-    <!-- 5. CASTER COLLISION LINKS (Tetap dipertahankan untuk kompatibilitas TF & Gazebo) -->
+    <!-- CASTER LINKS (Identik 100% dengan URDF cadangan) -->
     <joint name="caster1_wheel_joint" type="fixed">
         <parent link="chassis" />
         <child link="caster1_wheel" />
