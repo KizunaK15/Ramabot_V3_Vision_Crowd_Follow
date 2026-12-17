@@ -1,4 +1,4 @@
-# Parameter RAMABOT V3 Mode 3: 30 Hz Dual-Rate D435 Crowd Tracking (High-Response Lock/Re-ID) + 2D LiDAR Avoidance
+# Parameter RAMABOT V3 Mode 3: 30 Hz Dual-Rate D435 Crowd Tracking + Autonomous Release/Handover + 2D LiDAR Avoidance
 crowd_detector:
   ros__parameters:
     color_topic: /camera/camera/color/image_raw
@@ -6,7 +6,7 @@ crowd_detector:
     info_topic: /camera/camera/color/camera_info
     base_frame: base_footprint
     odom_frame: odom
-    # Optimasi Jetson Xavier NX (15W 6-Core): Tensor Persegi Panjang 192x320 (1.3 GFLOPs, 0% letterbox waste)
+    # Optimasi Jetson Xavier NX (15W 6-Core): 3 core ORT + 3 core bebas untuk 30Hz KLT/RealSense/LiDAR
     model_name: yolov8n_192x320.onnx
     input_size: 320
     input_height: 192
@@ -14,7 +14,7 @@ crowd_detector:
     nms_threshold: 0.45
     use_tensorrt: true
     use_cuda: true
-    num_threads: 4
+    num_threads: 3
     debug_max_hz: 15.0
     # 30 Hz Inter-Frame 3D Depth-Gated KLT Optical Flow
     klt_max_corners: 28
@@ -27,16 +27,23 @@ crowd_detector:
     max_height: 1.85
     depth_scale: 1.0
     depth_offset: 0.0
-    # High-Response Crowd Lock & Re-ID (UNLOCKED -> ACQUIRING -> LOCKED -> PREDICT -> LOST)
+    # High-Response Lock + 4-Kriteria Auto-Release & Target Handover
     lock_acquire_frames: 2
-    predict_timeout: 0.9
-    lock_timeout: 2.6
+    predict_timeout: 0.8
+    lock_timeout: 1.8
+    close_exit_timeout: 1.0
+    handover_idle_timeout: 4.0
+    idle_release_timeout: 8.0
+    blocked_release_timeout: 5.0
+    idle_move_radius: 0.28
+    parked_zone_radius: 0.45
+    max_lock_distance: 3.70
     spatial_gate_base: 0.85
     spatial_gate_max: 1.60
     hist_min_similarity: 0.44
-    reid_min_similarity: 0.52
-    engage_max_dist: 3.00
-    engage_max_lat: 0.80
+    reid_min_similarity: 0.56
+    engage_max_dist: 2.85
+    engage_max_lat: 0.75
     occlusion_iou: 0.15
     # D435 3-Zone Overhang Depth Shield
     obs_min_range: 0.28
@@ -52,7 +59,7 @@ safe_follower:
     use_lidar_avoidance: true
     fuse_depth_overhang: true
     scan_timeout: 0.65
-    # 30 Hz Low-Latency EMA + Velocity Feedforward + Deadzone Compensation M5Stack
+    # 30 Hz Low-Latency EMA + Velocity Feedforward + PD Yaw Damping
     standoff_distance: 1.10
     emergency_stop_dist: 0.70
     distance_deadband: 0.08

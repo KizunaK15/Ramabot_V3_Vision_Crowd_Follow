@@ -62,7 +62,7 @@ class CrowdDetectorNode(Node):
             nms_thresh=float(p('nms_threshold', 0.45).value),
             use_tensorrt=bool(p('use_tensorrt', True).value),
             use_cuda=bool(p('use_cuda', True).value),
-            num_threads=int(p('num_threads', 4).value),
+            num_threads=int(p('num_threads', 3).value),
         )
 
         self.min_dist = float(p('min_distance', 0.35).value)
@@ -75,14 +75,21 @@ class CrowdDetectorNode(Node):
 
         self.tracker = CrowdTracker(
             lock_acquire_frames=int(p('lock_acquire_frames', 2).value),
-            lock_timeout=float(p('lock_timeout', 2.6).value),
-            predict_timeout=float(p('predict_timeout', 0.9).value),
+            lock_timeout=float(p('lock_timeout', 1.8).value),
+            close_exit_timeout=float(p('close_exit_timeout', 1.0).value),
+            predict_timeout=float(p('predict_timeout', 0.8).value),
+            idle_release_timeout=float(p('idle_release_timeout', 8.0).value),
+            handover_idle_timeout=float(p('handover_idle_timeout', 4.0).value),
+            blocked_release_timeout=float(p('blocked_release_timeout', 5.0).value),
+            idle_move_radius=float(p('idle_move_radius', 0.28).value),
+            parked_zone_radius=float(p('parked_zone_radius', 0.45).value),
+            max_lock_distance=float(p('max_lock_distance', 3.70).value),
             gate_base=float(p('spatial_gate_base', 0.85).value),
             gate_max=float(p('spatial_gate_max', 1.60).value),
             hist_min_sim=float(p('hist_min_similarity', 0.44).value),
-            reid_min_sim=float(p('reid_min_similarity', 0.52).value),
-            engage_max_dist=float(p('engage_max_dist', 3.00).value),
-            engage_max_lat=float(p('engage_max_lat', 0.80).value),
+            reid_min_sim=float(p('reid_min_similarity', 0.56).value),
+            engage_max_dist=float(p('engage_max_dist', 2.85).value),
+            engage_max_lat=float(p('engage_max_lat', 0.75).value),
             occlusion_iou=float(p('occlusion_iou', 0.15).value),
         )
         self.klt = DepthGatedKLTTracker(
@@ -344,6 +351,7 @@ class CrowdDetectorNode(Node):
                 cnn_fps = self._cnn_fps
             self._cnn_event.set()
 
+            is_blocked = self._follower_state in ('LIDAR_STOP', 'OBS_STOP')
             with self._state_lock:
                 if cnn_dets is not None:
                     cands = []
@@ -352,7 +360,7 @@ class CrowdDetectorNode(Node):
                         if c is not None:
                             c['conf'] = d['conf']
                             cands.append(c)
-                    res = self.tracker.step(cands, now)
+                    res = self.tracker.step(cands, now, is_path_blocked=is_blocked)
                     ltr = res['locked_track']
                     if res['state'] == 'LOCKED' and ltr is not None and ltr.misses == 0 and not ltr.occluded:
                         self.klt.init_or_refresh(gray, depth_m, ltr.box, ltr.rx)
@@ -364,7 +372,7 @@ class CrowdDetectorNode(Node):
                         klt_box = self.klt.step(gray, depth_m)
                         if klt_box is not None:
                             klt_cand = self.project_candidate(frame, depth_m, klt_box, T_odom_base, with_hist=False)
-                    res = self.tracker.step_klt_only(klt_cand, now)
+                    res = self.tracker.step_klt_only(klt_cand, now, is_path_blocked=is_blocked)
 
             state = res['state']
             tid = res['target_id']
@@ -412,6 +420,8 @@ class CrowdDetectorNode(Node):
                 'motion': self._follower_state,
                 'target_id': tid,
                 'crowd': res['crowd_count'],
+                'event': res['last_event'],
+                'idle_s': round(res['idle_s'], 1),
                 'fps': round(self.fps, 1),
                 'cnn_fps': round(cnn_fps, 1),
                 'infer_ms': round(infer_ms, 1),
@@ -430,7 +440,7 @@ class CrowdDetectorNode(Node):
 
             if self.pub_debug.get_subscription_count() > 0 and (now - self._last_debug_t) >= (1.0 / self.debug_max_hz):
                 self._last_debug_t = now
-                self._publish_debug(frame, msg.header, res['tracks'], tid, state, infer_ms, clr_msg)
+                self._publish_debug(frame, msg.header, res, tid, state, infer_ms, clr_msg)
 
     def _publish_markers(self, stamp, tracks, target_id, state):
         arr = MarkerArray()
@@ -459,7 +469,14 @@ class CrowdDetectorNode(Node):
         if arr.markers:
             self.pub_markers.publish(arr)
 
-    def _publish_debug(self, frame, header, tracks, target_id, state, infer_ms, clr):
+    def _publish_debug(self, frame, header, res, target_id, state, infer_ms, clr):
+        tracks = res['tracks']
+        parked_ids = res['parked_ids']
+        idle_s = res['idle_s']
+        blocked_s = res['blocked_s']
+        idle_lim = self.tracker.idle_release_timeout
+        blk_lim = self.tracker.blocked_release_timeout
+
         for tr in tracks:
             if tr.misses > 0:
                 continue
@@ -467,10 +484,22 @@ class CrowdDetectorNode(Node):
             if tr.track_id == target_id and state in ('LOCKED', 'ACQUIRING'):
                 col = (0, 255, 0) if state == 'LOCKED' else (0, 215, 255)
                 cv2.rectangle(frame, (x, y), (x + w, y + h), col, 3)
-                occ = ' [OCC]' if tr.occluded else ''
+                tag = ''
+                if tr.occluded:
+                    tag += ' [OCC]'
+                if blocked_s >= 1.0 and blk_lim > 0:
+                    tag += f' [BLK {blocked_s:.0f}/{blk_lim:.0f}s]'
+                elif idle_s >= 2.0 and idle_lim > 0:
+                    tag += f' [IDLE {idle_s:.0f}/{idle_lim:.0f}s]'
                 cv2.putText(
-                    frame, f'{state} #{tr.track_id} {tr.rx:.2f}m{occ}',
-                    (max(4, x), max(46, y - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, col, 2
+                    frame, f'{state} #{tr.track_id} {tr.rx:.2f}m{tag}',
+                    (max(4, x), max(46, y - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 2
+                )
+            elif tr.track_id in parked_ids:
+                cv2.rectangle(frame, (x, y), (x + w, y + h), (180, 140, 90), 1)
+                cv2.putText(
+                    frame, f'PARKED #{tr.track_id} {tr.rx:.2f}m',
+                    (max(4, x), max(46, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (210, 175, 115), 1
                 )
             else:
                 cv2.rectangle(frame, (x, y), (x + w, y + h), (160, 160, 160), 1)
