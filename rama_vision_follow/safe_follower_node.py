@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
-"""Kendali Pengikut Manusia 25 Hz: Velocity-Feedforward Pursuit + Active Search + 2D LiDAR Avoidance.
+"""Kendali Pengikut Manusia 30 Hz Respons Tinggi + 2D LiDAR Obstacle Avoidance.
 
-Kontribusi Kendali Mode 3 RAMABOT V3:
-  1. Velocity-Feedforward + Standoff Control: memadukan error jarak dengan kecepatan radial Kalman
-     target dari kamera D435 agar robot mampu mengimbangi laju jalan manusia (hingga 0.52 m/s).
-  2. Kompensasi Deadzone Kinematik M5Stack (MOTOR_MIN_PWM=38, TRACK_WIDTH=0.230 m): mengangkat
-     kecepatan sudut rotasi di tempat di atas ambang efektif (0.98 rad/s) dengan histeresis halus
-     agar robot tidak tertahan gesekan statis saat memutar mencari/mengikuti target.
-  3. Active Target Recovery (SEARCH_LKP -> SEARCH_SCAN):
-     - Saat target keluar FOV / berbelok di tikungan, robot bergerak aman menuju Last-Known-Position
-       (SEARCH_LKP) dikawal penuh oleh 2D LiDAR, lalu melakukan sapuan rotasi terarah ke sisi keluar
-       terakhir (SEARCH_SCAN) hingga target ter-Re-ID kembali atau auto-release bersih.
-  4. 2D LiDAR Swept-Corridor Obstacle Avoidance (RPLIDAR A2M8 /scan + D435 3D Overhang).
+Karakteristik Respons Cepat & Prediktif:
+  1. Loop kendali 30 Hz sinkron dengan kamera D435 30 FPS + filter EMA latensi rendah (alpha=0.70,
+     menghilangkan jeda median filter ~200 ms).
+  2. Akselerasi responsif & pengereman asimetris tajam (accel 1.15 m/s^2, decel 1.90 m/s^2) ditambah
+     velocity feedforward Kalman & kompensasi deadzone rotasi M5Stack (min_inplace_angular_vel=0.96).
+  3. Perilaku LOST bersih tanpa maju buta / sapuan bolak-balik: robot berhenti maju seketika (v=0)
+     dan hanya menoleh satu kali menghadap titik keluar terakhir target di frame odom (berhenti
+     memutar begitu menghadap titik tersebut), siap Re-ID 1-frame instan atau reset bersih ke UNLOCKED.
 """
 import math
-from collections import deque
 
 import rclpy
 import tf2_ros
@@ -41,27 +37,24 @@ class SafeFollowerNode(Node):
         self.fuse_depth_overhang = bool(p('fuse_depth_overhang', True).value)
         self.scan_timeout = float(p('scan_timeout', 0.65).value)
 
-        self.d_ref = float(p('standoff_distance', 1.15).value)
+        self.d_ref = float(p('standoff_distance', 1.10).value)
         self.d_stop = float(p('emergency_stop_dist', 0.70).value)
-        self.db_d = float(p('distance_deadband', 0.10).value)
-        self.db_yaw = float(p('yaw_deadband', 0.08).value)
+        self.db_d = float(p('distance_deadband', 0.08).value)
+        self.db_yaw = float(p('yaw_deadband', 0.055).value)
+        self.ema_alpha = float(p('filter_alpha', 0.70).value)
 
-        self.kv = float(p('kp_linear', 0.65).value)
-        self.kff = float(p('k_feedforward', 0.65).value)
-        self.kw = float(p('kp_angular', 2.00).value)
-        self.v_max = float(p('max_linear_vel', 0.52).value)
+        self.kv = float(p('kp_linear', 0.78).value)
+        self.kff = float(p('k_feedforward', 0.68).value)
+        self.kw = float(p('kp_angular', 2.25).value)
+        self.v_max = float(p('max_linear_vel', 0.55).value)
         self.v_rev = float(p('max_reverse_vel', 0.0).value)
         self.w_max = float(p('max_angular_vel', 1.65).value)
         self.min_inplace_w = float(p('min_inplace_angular_vel', 0.96).value)
-        self.a_v = float(p('max_linear_accel', 0.65).value)
-        self.a_w = float(p('max_angular_accel', 2.20).value)
 
-        # Parameter Pencarian Aktif (SEARCH_LKP -> SEARCH_SCAN)
-        self.enable_active_search = bool(p('enable_active_search', True).value)
-        self.lkp_arrive_dist = float(p('search_lkp_arrive_dist', 0.92).value)
-        self.lkp_timeout = float(p('search_lkp_timeout', 2.4).value)
-        self.search_v_max = float(p('search_linear_vel', 0.32).value)
-        self.search_w = float(p('search_angular_vel', 1.05).value)
+        self.a_v_up = float(p('max_linear_accel', 1.15).value)
+        self.a_v_dn = float(p('max_linear_decel', 1.90).value)
+        self.a_w_up = float(p('max_angular_accel', 3.40).value)
+        self.a_w_dn = float(p('max_angular_decel', 4.50).value)
 
         self.obs_stop_dist = float(p('obs_stop_dist', 0.58).value)
         self.obs_slow_dist = float(p('obs_slow_dist', 1.15).value)
@@ -81,8 +74,8 @@ class SafeFollowerNode(Node):
             max_fov_deflection=float(p('max_fov_deflection', 0.50).value),
         )
 
-        self.timeout = float(p('target_timeout', 0.85).value)
-        self.rate = float(p('rate', 25.0).value)
+        self.timeout = float(p('target_timeout', 0.75).value)
+        self.rate = float(p('rate', 30.0).value)
         self.enabled = bool(p('enabled', True).value)
 
         self.tf_buffer = tf2_ros.Buffer()
@@ -101,27 +94,23 @@ class SafeFollowerNode(Node):
         self.target = None
         self.last_rx = None
         self.target_vel_odom = (0.0, 0.0)
-        self.exit_dir = 1.0
         self.v_rad_filt = 0.0
+        self._d_ema = None
+        self._y_ema = None
 
         self.latest_scan = None
         self.last_scan_rx = None
         self.T_base_laser = None
         self.status = 'UNLOCKED'
         self.depth_clr = (9.99, 9.99, 9.99)
-        self.d_hist = deque(maxlen=4)
-        self.y_hist = deque(maxlen=3)
         self.v = 0.0
         self.w = 0.0
         self.dt = 1.0 / self.rate
 
-        self._search_start_t = None
-        self._scan_start_t = None
-
         self.create_timer(self.dt, self.loop)
         self.get_logger().info(
-            f'SafeFollowerNode aktif @ {self.rate:.0f} Hz | '
-            f'Feedforward Pursuit + Active Search + 2D LiDAR Avoidance={self.use_lidar_avoidance}'
+            f'SafeFollowerNode High-Response aktif @ {self.rate:.0f} Hz | '
+            f'2D LiDAR Avoidance={self.use_lidar_avoidance} | standoff={self.d_ref} m'
         )
 
     def set_enabled_cb(self, req: SetBool.Request, res: SetBool.Response):
@@ -140,7 +129,6 @@ class SafeFollowerNode(Node):
 
     def kin_cb(self, msg: Vector3):
         self.target_vel_odom = (float(msg.x), float(msg.y))
-        self.exit_dir = 1.0 if msg.z >= 0.0 else -1.0
 
     def status_cb(self, msg: String):
         self.status = msg.data.split(':', 1)[0]
@@ -177,14 +165,14 @@ class SafeFollowerNode(Node):
         return (x, y), (vx_b, vy_b)
 
     def _compensate_angular_deadzone(self, tv: float, tw: float, yaw_err_abs: float) -> float:
-        """Kompensasi deadzone MOTOR_MIN_PWM=38 pada M5Stack saat rotasi di tempat (tv ~ 0)."""
+        """Kompensasi deadzone MOTOR_MIN_PWM=38 M5Stack saat rotasi di tempat (tv ~ 0)."""
         if abs(tv) >= 0.04 or abs(tw) < 1e-3:
             return tw
         sgn = 1.0 if tw > 0.0 else -1.0
-        if yaw_err_abs > 0.15:
+        if yaw_err_abs > 0.13:
             return sgn * max(abs(tw), self.min_inplace_w)
         if yaw_err_abs > self.db_yaw:
-            return sgn * max(abs(tw), 0.82 * self.min_inplace_w)
+            return sgn * max(abs(tw), 0.84 * self.min_inplace_w)
         return 0.0
 
     def _publish_lidar_clearance(self, sec: dict):
@@ -194,10 +182,18 @@ class SafeFollowerNode(Node):
         msg.z = float(min(sec.get('right', 9.99), 9.99))
         self.pub_lidar_clr.publish(msg)
 
+    def _reset_filters(self):
+        self._d_ema = None
+        self._y_ema = None
+        self.v_rad_filt = 0.0
+
     def send(self, tv: float, tw: float, reason: str):
-        self.v += max(-self.a_v * self.dt, min(self.a_v * self.dt, tv - self.v))
-        self.w += max(-self.a_w * self.dt, min(self.a_w * self.dt, tw - self.w))
-        if reason in ('ESTOP', 'OBS_STOP', 'LIDAR_STOP', 'DISABLED', 'WAIT_STANDBY'):
+        # Slew-rate asimetris: pengereman jauh lebih responsif daripada akselerasi
+        av = self.a_v_dn if abs(tv) < abs(self.v) else self.a_v_up
+        aw = self.a_w_dn if (abs(tw) < abs(self.w) or (tw * self.w < 0.0)) else self.a_w_up
+        self.v += max(-av * self.dt, min(av * self.dt, tv - self.v))
+        self.w += max(-aw * self.dt, min(aw * self.dt, tw - self.w))
+        if reason in ('ESTOP', 'OBS_STOP', 'LIDAR_STOP', 'DISABLED', 'LOST_HOLD'):
             self.v = 0.0
         if abs(self.v) < 1e-3 and tv == 0.0:
             self.v = 0.0
@@ -208,64 +204,6 @@ class SafeFollowerNode(Node):
         cmd.angular.z = float(self.w)
         self.pub_cmd.publish(cmd)
         self.pub_state.publish(String(data=reason))
-
-    def _run_active_search(self, now, xy_lkp, lidar_pts, sec: dict):
-        """Mode SEARCHING: 1) Maju aman ke LKP bila jauh, 2) Sapuan rotasi terarah mencari Re-ID."""
-        if not self.enable_active_search:
-            return self.send(0.0, 0.0, 'WAIT_SEARCHING')
-
-        if self._search_start_t is None:
-            self._search_start_t = now
-            self._scan_start_t = None
-        search_dt = (now - self._search_start_t).nanoseconds * 1e-9
-
-        # Tahap A: Bergerak hati-hati mendekati Last-Known-Position (tikungan/pintu terakhir target terlihat)
-        if (
-            xy_lkp is not None
-            and self._scan_start_t is None
-            and search_dt < self.lkp_timeout
-            and math.hypot(*xy_lkp) > self.lkp_arrive_dist
-        ):
-            dist_lkp = math.hypot(*xy_lkp)
-            yaw_lkp = math.atan2(xy_lkp[1], xy_lkp[0]) + 0.14 * self.exit_dir
-            tv = min(self.search_v_max, 0.50 * (dist_lkp - 0.65))
-            tw = max(-self.w_max, min(self.w_max, self.kw * yaw_lkp))
-            if lidar_pts is not None:
-                tv, tw, avoid_st, _ = self.lidar_avoid.modulate_pursuit(
-                    pts=lidar_pts, tv_cam=tv, tw_cam=tw, dist_target=dist_lkp,
-                    yaw_target=yaw_lkp, kw=self.kw, w_max=self.w_max,
-                    depth_clr=self.depth_clr, fuse_depth=self.fuse_depth_overhang,
-                )
-                if avoid_st == 'LIDAR_STOP':
-                    self._scan_start_t = now
-                else:
-                    return self.send(tv, tw, 'SEARCH_LKP')
-            elif self.depth_clr[1] > self.obs_stop_dist:
-                return self.send(tv, tw, 'SEARCH_LKP')
-            else:
-                self._scan_start_t = now
-
-        # Tahap B: Sapuan rotasi terarah (SEARCH_SCAN) menuju exit_dir lalu menyapu balik
-        if self._scan_start_t is None:
-            self._scan_start_t = now
-        scan_dt = (now - self._scan_start_t).nanoseconds * 1e-9
-
-        if scan_dt < 1.35:
-            tw_scan = self.exit_dir * self.search_w
-        elif scan_dt < 3.85:
-            tw_scan = -self.exit_dir * self.search_w
-        elif scan_dt < 5.15:
-            tw_scan = self.exit_dir * (0.90 * self.search_w)
-        else:
-            tw_scan = 0.0
-
-        # Cegah sudut bodi menyenggol dinding samping saat berputar mencari target
-        if tw_scan > 0.0 and sec.get('pinch_l', 9.99) < self.lidar_avoid.side_pinch_dist:
-            tw_scan = 0.0
-        elif tw_scan < 0.0 and sec.get('pinch_r', 9.99) < self.lidar_avoid.side_pinch_dist:
-            tw_scan = 0.0
-
-        return self.send(0.0, tw_scan, 'SEARCH_SCAN')
 
     def loop(self):
         now = self.get_clock().now()
@@ -288,23 +226,26 @@ class SafeFollowerNode(Node):
                 self._publish_lidar_clearance(sec)
 
         if not self.enabled:
-            self._search_start_t = None
+            self._reset_filters()
             return self.send(0.0, 0.0, 'DISABLED')
 
-        if self.status == 'SEARCHING':
-            self.d_hist.clear()
-            self.y_hist.clear()
-            self.v_rad_filt = 0.0
-            is_lkp = (self.target is not None and self.target.pose.position.z < 0.0)
-            return self._run_active_search(now, xy if is_lkp else None, lidar_pts, sec)
-
-        self._search_start_t = None
-        self._scan_start_t = None
+        # Saat LOST: berhenti maju seketika (v=0), cukup menoleh satu kali ke arah titik keluar terakhir di odom
+        if self.status == 'LOST':
+            self._reset_filters()
+            if xy is not None and math.hypot(*xy) > 0.35 and (self.target is not None and self.target.pose.position.z < 0.0):
+                yaw_look = max(-0.85, min(0.85, math.atan2(xy[1], xy[0])))
+                if abs(yaw_look) > self.db_yaw:
+                    tw_look = max(-self.w_max, min(self.w_max, self.kw * yaw_look))
+                    tw_look = self._compensate_angular_deadzone(0.0, tw_look, abs(yaw_look))
+                    if tw_look > 0.0 and sec.get('pinch_l', 9.99) < self.lidar_avoid.side_pinch_dist:
+                        tw_look = 0.0
+                    elif tw_look < 0.0 and sec.get('pinch_r', 9.99) < self.lidar_avoid.side_pinch_dist:
+                        tw_look = 0.0
+                    return self.send(0.0, tw_look, 'LOST_HOLD')
+            return self.send(0.0, 0.0, 'WAIT_LOST')
 
         if self.status not in ('LOCKED', 'PREDICT'):
-            self.d_hist.clear()
-            self.y_hist.clear()
-            self.v_rad_filt = 0.0
+            self._reset_filters()
             return self.send(0.0, 0.0, f'WAIT_{self.status}')
 
         if self.last_rx is None or (now - self.last_rx).nanoseconds * 1e-9 > self.timeout:
@@ -312,15 +253,22 @@ class SafeFollowerNode(Node):
         if xy is None:
             return self.send(0.0, 0.0, 'NO_TF')
 
-        # 1. Pengejaran Target Kamera D435 dengan Velocity Feedforward + Deadzone Compensation
+        # 1. Filter EMA Latensi Rendah + Velocity Feedforward dari Kamera D435
         raw_d = math.hypot(*xy)
-        self.d_hist.append(raw_d)
-        self.y_hist.append(math.atan2(xy[1], xy[0]))
-        dist = sorted(self.d_hist)[len(self.d_hist) // 2]
-        yaw = sorted(self.y_hist)[len(self.y_hist) // 2]
+        raw_y = math.atan2(xy[1], xy[0])
+        if self._d_ema is None:
+            self._d_ema, self._y_ema = raw_d, raw_y
+        else:
+            a = self.ema_alpha
+            self._d_ema = a * raw_d + (1.0 - a) * self._d_ema
+            dy = math.atan2(math.sin(raw_y - self._y_ema), math.cos(raw_y - self._y_ema))
+            self._y_ema = math.atan2(math.sin(self._y_ema + a * dy), math.cos(self._y_ema + a * dy))
+
+        dist = self._d_ema
+        yaw = self._y_ema
 
         v_rad = (xy[0] * v_base[0] + xy[1] * v_base[1]) / max(raw_d, 0.30)
-        self.v_rad_filt = 0.65 * self.v_rad_filt + 0.35 * max(-0.25, min(0.65, v_rad))
+        self.v_rad_filt = 0.55 * self.v_rad_filt + 0.45 * max(-0.25, min(0.65, v_rad))
 
         tw = 0.0 if abs(yaw) <= self.db_yaw else max(-self.w_max, min(self.w_max, self.kw * yaw))
         if dist < self.d_stop:
@@ -328,11 +276,11 @@ class SafeFollowerNode(Node):
             return self.send(0.0, tw, 'ESTOP')
 
         err = dist - self.d_ref
-        if abs(err) <= self.db_d and self.v_rad_filt < 0.08:
+        if abs(err) <= self.db_d and self.v_rad_filt < 0.07:
             tv = 0.0
         elif err > -self.db_d:
             v_des = self.kv * max(0.0, err) + self.kff * max(0.0, self.v_rad_filt)
-            tv = min(self.v_max, v_des * max(0.25, math.cos(min(abs(yaw), math.pi / 2.0))))
+            tv = min(self.v_max, v_des * max(0.28, math.cos(min(abs(yaw), math.pi / 2.0))))
         else:
             tv = max(self.v_rev, self.kv * err)
 

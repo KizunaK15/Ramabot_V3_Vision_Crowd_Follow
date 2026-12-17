@@ -1,4 +1,4 @@
-# Parameter RAMABOT V3 Mode 3: Dual-Rate 30 Hz D435 Crowd Tracking + Active Re-ID Search + 2D LiDAR Avoidance
+# Parameter RAMABOT V3 Mode 3: 30 Hz Dual-Rate D435 Crowd Tracking (High-Response Lock/Re-ID) + 2D LiDAR Avoidance
 crowd_detector:
   ros__parameters:
     color_topic: /camera/camera/color/image_raw
@@ -27,18 +27,16 @@ crowd_detector:
     max_height: 1.85
     depth_scale: 1.0
     depth_offset: 0.0
-    # 6-State Target Lifecycle FSM (STANDBY / UNLOCKED / ACQUIRING / LOCKED / PREDICT / SEARCHING)
-    auto_engage: true
-    lock_acquire_frames: 4
-    predict_timeout: 1.1
-    search_timeout: 7.5
-    release_cooldown: 3.5
-    spatial_gate_base: 0.80
-    spatial_gate_max: 1.50
-    hist_min_similarity: 0.45
-    reid_min_similarity: 0.54
-    engage_max_dist: 2.60
-    engage_max_lat: 0.55
+    # High-Response Crowd Lock & Re-ID (UNLOCKED -> ACQUIRING -> LOCKED -> PREDICT -> LOST)
+    lock_acquire_frames: 2
+    predict_timeout: 0.9
+    lock_timeout: 2.6
+    spatial_gate_base: 0.85
+    spatial_gate_max: 1.60
+    hist_min_similarity: 0.44
+    reid_min_similarity: 0.52
+    engage_max_dist: 3.00
+    engage_max_lat: 0.80
     occlusion_iou: 0.15
     # D435 3-Zone Overhang Depth Shield
     obs_min_range: 0.28
@@ -54,26 +52,23 @@ safe_follower:
     use_lidar_avoidance: true
     fuse_depth_overhang: true
     scan_timeout: 0.65
-    # Velocity-Feedforward Pursuit + Kompensasi Deadzone M5Stack (MOTOR_MIN_PWM=38, TRACK_WIDTH=0.230m)
-    standoff_distance: 1.15
+    # 30 Hz Low-Latency EMA + Velocity Feedforward + Deadzone Compensation M5Stack
+    standoff_distance: 1.10
     emergency_stop_dist: 0.70
-    distance_deadband: 0.10
-    yaw_deadband: 0.08
-    kp_linear: 0.65
-    k_feedforward: 0.65
-    kp_angular: 2.00
-    max_linear_vel: 0.52
+    distance_deadband: 0.08
+    yaw_deadband: 0.055
+    filter_alpha: 0.70
+    kp_linear: 0.78
+    k_feedforward: 0.68
+    kp_angular: 2.25
+    max_linear_vel: 0.55
     max_reverse_vel: 0.0
     max_angular_vel: 1.65
     min_inplace_angular_vel: 0.96
-    max_linear_accel: 0.65
-    max_angular_accel: 2.20
-    # Pencarian Aktif Target Hilang (SEARCH_LKP -> SEARCH_SCAN)
-    enable_active_search: true
-    search_lkp_arrive_dist: 0.92
-    search_lkp_timeout: 2.4
-    search_linear_vel: 0.32
-    search_angular_vel: 1.05
+    max_linear_accel: 1.15
+    max_linear_decel: 1.90
+    max_angular_accel: 3.40
+    max_angular_decel: 4.50
     # 2D LiDAR Swept-Corridor Obstacle Avoidance (bodi fisik 0.57 x 0.50 m)
     lidar_min_range: 0.14
     lidar_max_range: 3.20
@@ -87,6 +82,6 @@ safe_follower:
     target_mask_lat: 0.42
     max_fov_deflection: 0.50
     obs_avoid_gain: 0.55
-    target_timeout: 0.85
-    rate: 25.0
+    target_timeout: 0.75
+    rate: 30.0
     enabled: true

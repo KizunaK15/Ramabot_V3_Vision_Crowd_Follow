@@ -1,19 +1,9 @@
 #!/usr/bin/env python3
-"""Node ROS 2 Persepsi RGB-D Terdekopel 30 Hz (Async YOLOv8n 192x320 + Depth-Gated 3D-KLT).
+"""Node ROS 2 Persepsi RGB-D 30 Hz (Async YOLOv8n 192x320 + Depth-Gated KLT + Fast Lock/Re-ID).
 
-Arsitektur Dual-Rate untuk mengunci performa > 20-30 FPS pada NVIDIA Jetson Xavier NX (15W):
-  1. Thread Detektor Asinkron (_cnn_loop): mengeksekusi YOLOv8n 192x320 (1.3 GFLOPs) secara kontinu
-     tanpa pernah menahan aliran frame kamera 30 Hz.
-  2. Thread Pelacak Cepat 30 Hz (_track_loop): memproses SETIAP frame RGB-D 30 Hz (~2.5 ms/frame)
-     menggunakan Depth-Gated Pyramidal Lucas-Kanade Optical Flow + Kalman Filter 2D di frame odom,
-     6-State Target Lifecycle FSM (STANDBY/UNLOCKED/ACQUIRING/LOCKED/PREDICT/SEARCHING), serta
-     perisai overhang 3D D435.
-
-Layanan Kontrol Siklus Hidup Target (HRI / Operator / Dashboard):
-  - /human_detection/lock_target    (Trigger) : Kunci target sekarang / pindah ke orang berikutnya.
-  - /human_detection/release_target (Trigger) : Lepaskan target sepenuhnya ke mode STANDBY (robot diam).
-  - /human_detection/reset_lock     (Trigger) : Lepas target lama (cooldown 3.5 s) & cari target baru.
-  - /human_detection/set_auto_lock  (SetBool) : Aktifkan / matikan auto-engagement.
+Mempertahankan performa FPS tinggi (>24-30 FPS) dari arsitektur Dual-Rate 192x320 + KLT,
+dipadukan dengan metode penguncian & pemulihan target langsung (UNLOCKED -> ACQUIRING -> LOCKED ->
+PREDICT -> LOST) yang ditingkatkan kecepatan responsnya.
 """
 import json
 import os
@@ -84,18 +74,16 @@ class CrowdDetectorNode(Node):
         self.debug_max_hz = float(p('debug_max_hz', 15.0).value)
 
         self.tracker = CrowdTracker(
-            lock_acquire_frames=int(p('lock_acquire_frames', 4).value),
-            predict_timeout=float(p('predict_timeout', 1.1).value),
-            search_timeout=float(p('search_timeout', 7.5).value),
-            gate_base=float(p('spatial_gate_base', 0.80).value),
-            gate_max=float(p('spatial_gate_max', 1.50).value),
-            hist_min_sim=float(p('hist_min_similarity', 0.45).value),
-            reid_min_sim=float(p('reid_min_similarity', 0.54).value),
-            engage_max_dist=float(p('engage_max_dist', 2.60).value),
-            engage_max_lat=float(p('engage_max_lat', 0.55).value),
+            lock_acquire_frames=int(p('lock_acquire_frames', 2).value),
+            lock_timeout=float(p('lock_timeout', 2.6).value),
+            predict_timeout=float(p('predict_timeout', 0.9).value),
+            gate_base=float(p('spatial_gate_base', 0.85).value),
+            gate_max=float(p('spatial_gate_max', 1.60).value),
+            hist_min_sim=float(p('hist_min_similarity', 0.44).value),
+            reid_min_sim=float(p('reid_min_similarity', 0.52).value),
+            engage_max_dist=float(p('engage_max_dist', 3.00).value),
+            engage_max_lat=float(p('engage_max_lat', 0.80).value),
             occlusion_iou=float(p('occlusion_iou', 0.15).value),
-            release_cooldown=float(p('release_cooldown', 3.5).value),
-            auto_engage=bool(p('auto_engage', True).value),
         )
         self.klt = DepthGatedKLTTracker(
             max_corners=int(p('klt_max_corners', 28).value),
@@ -170,8 +158,7 @@ class CrowdDetectorNode(Node):
         self._track_thread.start()
 
         self.get_logger().info(
-            f'CrowdDetectorNode Dual-Rate 30Hz aktif | backend={self.backend.backend_name} | '
-            f'Depth-Gated 3D-KLT + 6-State Search/Release FSM'
+            f'CrowdDetectorNode 30Hz High-Response aktif | backend={self.backend.backend_name}'
         )
 
     def stop_worker(self):
@@ -187,7 +174,7 @@ class CrowdDetectorNode(Node):
             self.tracker.reset_lock(time.monotonic())
             self.klt.clear()
         res.success = True
-        res.message = 'Target lama dilepas (cooldown 3.5s) -> siap mengunci target baru (UNLOCKED).'
+        res.message = 'Target lock di-reset ke UNLOCKED.'
         return res
 
     def release_cb(self, _req, res):
@@ -195,7 +182,7 @@ class CrowdDetectorNode(Node):
             self.tracker.release_to_standby()
             self.klt.clear()
         res.success = True
-        res.message = 'Target dilepaskan sepenuhnya ke STANDBY (robot berhenti & tidak auto-lock).'
+        res.message = 'Target dilepas (auto-lock dimatikan sementara hingga lock_target / reset_lock dipanggil).'
         return res
 
     def lock_target_cb(self, _req, res):
@@ -208,11 +195,11 @@ class CrowdDetectorNode(Node):
 
     def auto_lock_cb(self, req: SetBool.Request, res: SetBool.Response):
         with self._state_lock:
-            self.tracker.set_auto_engage(req.data, time.monotonic())
+            self.tracker.set_auto_engage(req.data)
             if not req.data:
                 self.klt.clear()
         res.success = True
-        res.message = f'Auto-lock engagement={"AKTIF (UNLOCKED)" if req.data else "NONAKTIF (STANDBY)"}'
+        res.message = f'Auto-lock={"AKTIF" if req.data else "NONAKTIF"}'
         return res
 
     def info_cb(self, msg: CameraInfo):
@@ -283,7 +270,6 @@ class CrowdDetectorNode(Node):
         }
 
     def _cnn_worker_loop(self):
-        """Utas latar belakang: inferensi YOLOv8n 192x320 secara asinkron tanpa menghambat loop 30 Hz."""
         last_seq = -1
         while self._running and rclpy.ok():
             if not self._cnn_event.wait(timeout=0.2):
@@ -313,7 +299,6 @@ class CrowdDetectorNode(Node):
                 self._infer_ms = dt_ms
 
     def _track_worker_loop(self):
-        """Utas utama 30 Hz: memproses setiap frame D435 dengan Depth-Gated KLT + hasil CNN terbaru."""
         while self._running and rclpy.ok():
             if not self._track_event.wait(timeout=0.2):
                 continue
@@ -348,7 +333,6 @@ class CrowdDetectorNode(Node):
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             now = time.monotonic()
 
-            # Kirim frame terbaru ke utas detektor YOLOv8n bila utas tersebut siap
             with self._cnn_lock:
                 self._cnn_input_frame = frame
                 self._cnn_input_seq = seq
@@ -400,19 +384,19 @@ class CrowdDetectorNode(Node):
                 ps.header.frame_id = self.odom_frame
                 ps.pose.position.x = float(res['target_xy'][0])
                 ps.pose.position.y = float(res['target_xy'][1])
-                # z = +1.0 (live/predict target), z = -1.0 (Last-Known-Position LKP saat SEARCHING)
-                ps.pose.position.z = -1.0 if res['is_lkp'] else 1.0
+                # z = +1.0 (aktif mengikuti), z = -1.0 (LOST: hanya hadapkan kamera v=0 ke arah keluar target)
+                ps.pose.position.z = -1.0 if res['look_only'] else 1.0
                 ps.pose.orientation.w = 1.0
                 self.pub_pose.publish(ps)
 
             kin = Vector3()
             kin.x = float(res['target_vel'][0])
             kin.y = float(res['target_vel'][1])
-            kin.z = float(res['exit_dir'])
+            kin.z = 0.0
             self.pub_kin.publish(kin)
 
             self.pub_status.publish(String(data=f'{state}:ID={tid}:crowd={res["crowd_count"]}'))
-            self._publish_markers(msg.header.stamp, res['tracks'], tid, state, res['target_xy'], res['is_lkp'])
+            self._publish_markers(msg.header.stamp, res['tracks'], tid, state)
 
             self.fps_n += 1
             if now - self.fps_t >= 1.0:
@@ -430,7 +414,6 @@ class CrowdDetectorNode(Node):
                 'cnn_fps': round(cnn_fps, 1),
                 'infer_ms': round(infer_ms, 1),
                 'backend': self.backend.backend_name,
-                'exit_dir': 'LEFT' if res['exit_dir'] > 0 else 'RIGHT',
                 'clr_c': round(clr_msg.y, 2),
             }
             if self._lidar_clr is not None:
@@ -445,9 +428,9 @@ class CrowdDetectorNode(Node):
 
             if self.pub_debug.get_subscription_count() > 0 and (now - self._last_debug_t) >= (1.0 / self.debug_max_hz):
                 self._last_debug_t = now
-                self._publish_debug(frame, msg.header, res['tracks'], tid, state, infer_ms, clr_msg, res['exit_dir'])
+                self._publish_debug(frame, msg.header, res['tracks'], tid, state, infer_ms, clr_msg)
 
-    def _publish_markers(self, stamp, tracks, target_id, state, target_xy, is_lkp):
+    def _publish_markers(self, stamp, tracks, target_id, state):
         arr = MarkerArray()
         for tr in tracks:
             if tr.misses > 3:
@@ -471,28 +454,10 @@ class CrowdDetectorNode(Node):
                 m.color.r, m.color.g, m.color.b, m.color.a = (0.65, 0.65, 0.75, 0.45)
             m.lifetime.nanosec = 300_000_000
             arr.markers.append(m)
-
-        # Tampilkan silinder transparan biru/oranye pada titik Last-Known-Position (LKP) saat SEARCHING
-        if is_lkp and target_xy is not None:
-            lm = Marker()
-            lm.header.stamp = stamp
-            lm.header.frame_id = self.odom_frame
-            lm.ns = 'search_lkp'
-            lm.id = 999
-            lm.type = Marker.CYLINDER
-            lm.action = Marker.ADD
-            lm.pose.position.x, lm.pose.position.y, lm.pose.position.z = target_xy[0], target_xy[1], 0.50
-            lm.pose.orientation.w = 1.0
-            lm.scale.x = lm.scale.y = 0.55
-            lm.scale.z = 1.00
-            lm.color.r, lm.color.g, lm.color.b, lm.color.a = (0.15, 0.75, 1.0, 0.55)
-            lm.lifetime.nanosec = 350_000_000
-            arr.markers.append(lm)
-
         if arr.markers:
             self.pub_markers.publish(arr)
 
-    def _publish_debug(self, frame, header, tracks, target_id, state, infer_ms, clr, exit_dir):
+    def _publish_debug(self, frame, header, tracks, target_id, state, infer_ms, clr):
         for tr in tracks:
             if tr.misses > 0:
                 continue
@@ -511,18 +476,6 @@ class CrowdDetectorNode(Node):
                     frame, f'CROWD #{tr.track_id} {tr.rx:.2f}m',
                     (max(4, x), max(46, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (190, 190, 190), 1
                 )
-
-        if state == 'SEARCHING':
-            arrow = '<< SCAN LEFT' if exit_dir > 0 else 'SCAN RIGHT >>'
-            cv2.putText(
-                frame, f'ACTIVE RE-ID SEARCH ({arrow})',
-                (14, frame.shape[0] - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 190, 255), 2, cv2.LINE_AA
-            )
-        elif state == 'STANDBY':
-            cv2.putText(
-                frame, 'STANDBY (TARGET RELEASED)',
-                (14, frame.shape[0] - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (180, 180, 255), 2, cv2.LINE_AA
-            )
 
         cv2.rectangle(frame, (0, 0), (frame.shape[1], 36), (15, 20, 28), -1)
         cv2.putText(
