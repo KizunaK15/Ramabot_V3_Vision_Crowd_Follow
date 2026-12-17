@@ -177,7 +177,7 @@ def generate_launch_description():
         DeclareLaunchArgument('cam_z', default_value='0.90'),
         DeclareLaunchArgument('cam_pitch_deg', default_value='0.0'),
         DeclareLaunchArgument('cam_yaw_deg', default_value='0.0'),
-        DeclareLaunchArgument('profile', default_value='424x240x15'),
+        DeclareLaunchArgument('profile', default_value='424x240x30'),
         DeclareLaunchArgument('camera', default_value='true'),
         DeclareLaunchArgument('use_lidar', default_value='true'),
         DeclareLaunchArgument('lidar_port', default_value='/dev/rplidar'),

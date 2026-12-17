@@ -1,31 +1,25 @@
 #!/usr/bin/env bash
-# Konversi yolov8n.onnx -> yolov8n_fp16.engine (TensorRT FP16) di NVIDIA Jetson Xavier NX
-set -eo pipefail
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MODEL_DIR="$(dirname "$SCRIPT_DIR")/models"
-ONNX_FILE="${1:-$MODEL_DIR/yolov8n.onnx}"
-ENGINE_FILE="${2:-$MODEL_DIR/yolov8n_fp16.engine}"
+MODEL_DIR="$(cd "${SCRIPT_DIR}/../models" && pwd)"
+ONNX_FILE="${MODEL_DIR}/yolov8n_192x320.onnx"
+ENGINE_FILE="${MODEL_DIR}/yolov8n_fp16.engine"
 
-if [[ ! -f "$ONNX_FILE" ]]; then
-  echo "[ERROR] File ONNX tidak ditemukan: $ONNX_FILE"
-  exit 1
+TRTEXEC="/usr/src/tensorrt/bin/trtexec"
+if command -v trtexec >/dev/null 2>&1; then
+  TRTEXEC="$(command -v trtexec)"
 fi
 
-TRTEXEC=$(command -v trtexec || echo "/usr/src/tensorrt/bin/trtexec")
-if [[ ! -x "$TRTEXEC" ]]; then
-  echo "[ERROR] trtexec tidak ditemukan. Pastikan JetPack TensorRT terpasang di Jetson."
-  exit 1
+if [[ ! -x "${TRTEXEC}" ]]; then
+  echo "[INFO] trtexec belum terpasang pada L4T dasar; sistem otomatis memakai Dual-Rate 30Hz Depth-Gated KLT + ONNX 192x320 (1.3 GFLOPs)."
+  exit 0
 fi
 
-echo "[INFO] Membangun TensorRT FP16 engine untuk Jetson Xavier NX (Volta 384-Core)..."
-"$TRTEXEC" \
-  --onnx="$ONNX_FILE" \
-  --saveEngine="$ENGINE_FILE" \
+echo "[INFO] Mengompilasi TensorRT FP16 engine (192x320) di GPU Volta Jetson Xavier NX..."
+"${TRTEXEC}" \
+  --onnx="${ONNX_FILE}" \
+  --saveEngine="${ENGINE_FILE}" \
   --fp16 \
-  --workspace=1024 \
-  --minShapes=images:1x3x416x416 \
-  --optShapes=images:1x3x416x416 \
-  --maxShapes=images:1x3x416x416
-
-echo "[OK] Engine tersimpan di: $ENGINE_FILE"
+  --workspace=512
+echo "[OK] Engine tersimpan: ${ENGINE_FILE}"

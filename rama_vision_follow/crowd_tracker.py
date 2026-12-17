@@ -1,11 +1,13 @@
-"""Multi-Object Crowd Tracker berbasis Kalman Filter 2D + Hungarian Assignment + Multi-Part HSV Re-ID.
+"""Multi-Object Crowd Tracker + 6-State Hierarchical Target Lifecycle FSM.
 
-Dirancang khusus untuk mencegah ID Switch ketika banyak orang berpapasan (crowd crossing)
-di depan kamera Intel RealSense D435 pada robot RAMABOT V3:
-  1. Melacak SELURUH orang di keramaian secara simultan (ID persisten di frame odom).
-  2. Menggunakan ciri penampilan 2-bagian (torso atas + torso bawah/celana) dalam HSV.
-  3. Menerapkan Occlusion Freeze (IoU > 0.15 dengan track lain membekukan pembaruan warna).
-  4. Menerapkan Re-Identification Gallery ketika target terkunci muncul kembali setelah tertutup.
+Mesin Status Siklus Hidup Target (6-State FSM untuk Penelitian HRI & Pengikutan Manusia):
+  1. STANDBY   : Target dilepaskan secara eksplisit (disengaged); robot diam & TIDAK mengunci otomatis.
+  2. UNLOCKED  : Siaga aktif memindai kerucut interaksi depan (dilengkapi anti-relock cooldown).
+  3. ACQUIRING : Verifikasi persistensi temporal sebelum menggerakkan aktuator.
+  4. LOCKED    : Penguncian multi-isyarat (Kalman 2D odom + Hungarian + 2-Part HSV + Depth-Gated KLT).
+  5. PREDICT   : Coasting kecepatan konstan Kalman selama okulasi singkat (<= predict_timeout).
+  6. SEARCHING : Pencarian aktif berbasis Last-Known-Position (LKP) & sapuan arah keluar (exit_dir)
+                 dengan pencocokan Wide-FOV Multi-Part HSV Re-ID Gallery hingga search_timeout.
 """
 import math
 import cv2
@@ -14,7 +16,7 @@ from scipy.optimize import linear_sum_assignment
 
 
 def compute_multipart_hist(frame: np.ndarray, box: tuple):
-    """Ekstrak histogram HSV 2-bagian: baju (20-50% tinggi) & bawah (52-80% tinggi)."""
+    """Ekstrak histogram HSV 2-bagian: torso atas/baju (20-50%) & torso bawah/celana (52-80%)."""
     x, y, w, h = box
     fh, fw = frame.shape[:2]
 
@@ -35,7 +37,6 @@ def compute_multipart_hist(frame: np.ndarray, box: tuple):
 
 
 def multipart_similarity(h_a, h_b) -> float:
-    """Kemiripan gabungan [0..1] (bobot 0.65 torso atas + 0.35 torso bawah)."""
     if h_a is None or h_b is None:
         return 0.5
     sims, weights = [], []
@@ -81,7 +82,7 @@ class PersonTrack:
     def __init__(self, track_id: int, cand: dict, now: float):
         self.track_id = track_id
         self.x = np.array([cand['odom'][0], cand['odom'][1], 0.0, 0.0], dtype=np.float64)
-        self.P = np.diag([0.15, 0.15, 0.5, 0.5])
+        self.P = np.diag([0.12, 0.12, 0.45, 0.45])
         self.box = cand['box']
         self.rx = cand['rx']
         self.ry = cand['ry']
@@ -96,29 +97,29 @@ class PersonTrack:
         self.occluded = False
 
     def predict(self, now: float):
-        dt = max(0.01, min(0.5, now - self.last_predict))
+        dt = max(0.005, min(0.5, now - self.last_predict))
         self.last_predict = now
+        damp = 0.96 if dt < 0.06 else 0.90
         F = np.array([
-            [1.0, 0.0, dt,  0.0],
-            [0.0, 1.0, 0.0, dt],
-            [0.0, 0.0, 0.92, 0.0],  # velocity damping saat tidak teramati
-            [0.0, 0.0, 0.0, 0.92],
+            [1.0, 0.0, dt,   0.0],
+            [0.0, 1.0, 0.0,  dt],
+            [0.0, 0.0, damp, 0.0],
+            [0.0, 0.0, 0.0,  damp],
         ], dtype=np.float64)
-        q_pos = 0.08 * dt
-        q_vel = 0.35 * dt
+        q_pos = 0.06 * dt
+        q_vel = 0.30 * dt
         Q = np.diag([q_pos, q_pos, q_vel, q_vel])
         self.x = F @ self.x
-        # Batasi kecepatan manusia wajar (<= 1.6 m/s)
         spd = math.hypot(self.x[2], self.x[3])
-        if spd > 1.6:
-            self.x[2] *= 1.6 / spd
-            self.x[3] *= 1.6 / spd
+        if spd > 1.65:
+            self.x[2] *= 1.65 / spd
+            self.x[3] *= 1.65 / spd
         self.P = F @ self.P @ F.T + Q
 
-    def update(self, cand: dict, now: float, occluded: bool):
+    def update(self, cand: dict, now: float, occluded: bool, update_appearance: bool = True):
         z = np.array([cand['odom'][0], cand['odom'][1]], dtype=np.float64)
         H = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=np.float64)
-        R = np.diag([0.04, 0.04])
+        R = np.diag([0.035, 0.035])
         y_res = z - H @ self.x
         S = H @ self.P @ H.T + R
         K = self.P @ H.T @ np.linalg.inv(S)
@@ -129,13 +130,14 @@ class PersonTrack:
         self.rx = cand['rx']
         self.ry = cand['ry']
         self.rz = cand['rz']
-        self.conf = cand['conf']
+        self.conf = cand.get('conf', self.conf)
         self.roi = cand['roi']
-        self.hits += 1
+        if update_appearance:
+            self.hits += 1
         self.misses = 0
         self.last_seen = now
         self.occluded = occluded
-        if not occluded:
+        if update_appearance and (not occluded) and cand.get('hist') is not None:
             self.hist = blend_multipart_hist(self.hist, cand['hist'], alpha=0.12)
 
     @property
@@ -148,24 +150,26 @@ class PersonTrack:
 
 
 class CrowdTracker:
-    """Pengelola pelacakan keramaian (MOT) dan mesin status penguncian target tunggal."""
+    """Pengelola MOT keramaian dan 6-State FSM (STANDBY/UNLOCKED/ACQUIRING/LOCKED/PREDICT/SEARCHING)."""
 
     def __init__(
         self,
-        lock_acquire_frames: int = 3,
-        lock_timeout: float = 4.0,
-        predict_timeout: float = 1.5,
+        lock_acquire_frames: int = 4,
+        predict_timeout: float = 1.1,
+        search_timeout: float = 7.5,
         gate_base: float = 0.80,
-        gate_max: float = 1.45,
+        gate_max: float = 1.50,
         hist_min_sim: float = 0.45,
-        reid_min_sim: float = 0.56,
-        engage_max_dist: float = 2.80,
-        engage_max_lat: float = 0.70,
+        reid_min_sim: float = 0.54,
+        engage_max_dist: float = 2.60,
+        engage_max_lat: float = 0.55,
         occlusion_iou: float = 0.15,
+        release_cooldown: float = 3.5,
+        auto_engage: bool = True,
     ):
         self.lock_acquire_frames = int(lock_acquire_frames)
-        self.lock_timeout = float(lock_timeout)
         self.predict_timeout = float(predict_timeout)
+        self.search_timeout = float(search_timeout)
         self.gate_base = float(gate_base)
         self.gate_max = float(gate_max)
         self.hist_min_sim = float(hist_min_sim)
@@ -173,26 +177,108 @@ class CrowdTracker:
         self.engage_max_dist = float(engage_max_dist)
         self.engage_max_lat = float(engage_max_lat)
         self.occlusion_iou = float(occlusion_iou)
+        self.release_cooldown = float(release_cooldown)
+        self.auto_engage = bool(auto_engage)
 
         self.next_id = 1
         self.tracks: dict[int, PersonTrack] = {}
 
-        # Target lock state machine: UNLOCKED | ACQUIRING | LOCKED
+        self.lock_state = 'UNLOCKED' if self.auto_engage else 'STANDBY'
+        self.locked_track_id = None
+        self.reid_gallery_hist = None
+        self.reid_last_xy = None
+        self.reid_lost_since = None
+        self.exit_dir = 1  # +1 = keluar ke sisi kiri (+y_base), -1 = keluar ke sisi kanan (-y_base)
+
+        # Anti-relock cooldown saat operator melakukan reset_lock di depan target lama
+        self._suppressed_tid = None
+        self._suppressed_xy = None
+        self._suppress_until = 0.0
+
+    def release_to_standby(self):
+        """Lepaskan target sepenuhnya ke mode STANDBY (tidak akan auto-lock sebelum diaktifkan lagi)."""
+        self.auto_engage = False
+        self.lock_state = 'STANDBY'
+        self.locked_track_id = None
+        self.reid_gallery_hist = None
+        self.reid_last_xy = None
+        self.reid_lost_since = None
+
+    def set_auto_engage(self, enabled: bool, now: float = 0.0):
+        self.auto_engage = bool(enabled)
+        if not self.auto_engage:
+            self.release_to_standby()
+        elif self.lock_state == 'STANDBY':
+            self.lock_state = 'UNLOCKED'
+
+    def reset_lock(self, now: float = 0.0):
+        """Lepas target saat ini dengan cooldown 3.5 detik agar tidak langsung mengunci orang yang sama."""
+        if self.locked_track_id is not None:
+            self._suppressed_tid = self.locked_track_id
+            tr = self.tracks.get(self.locked_track_id)
+            self._suppressed_xy = tr.pos_odom if tr is not None else self.reid_last_xy
+            self._suppress_until = now + self.release_cooldown
+        self.auto_engage = True
         self.lock_state = 'UNLOCKED'
         self.locked_track_id = None
         self.reid_gallery_hist = None
         self.reid_last_xy = None
         self.reid_lost_since = None
 
-    def reset_lock(self):
-        self.lock_state = 'UNLOCKED'
-        self.locked_track_id = None
-        self.reid_gallery_hist = None
-        self.reid_last_xy = None
+    def lock_or_switch_target(self, now: float) -> tuple:
+        """Kunci target paling tengah sekarang juga, atau pindah ke orang berikutnya di keramaian."""
+        visible = [
+            tr for tr in self.tracks.values()
+            if (now - tr.last_seen) <= 0.45 and tr.rx <= 3.60
+        ]
+        if not visible:
+            self.auto_engage = True
+            self.lock_state = 'UNLOCKED'
+            return False, 'Belum ada manusia terlihat; mode ARMED (UNLOCKED) diaktifkan.'
+
+        visible.sort(key=lambda t: abs(t.ry) * 1.8 + 0.35 * t.rx)
+        chosen = visible[0]
+        if self.lock_state == 'LOCKED' and self.locked_track_id is not None and len(visible) >= 2:
+            others = [t for t in visible if t.track_id != self.locked_track_id]
+            if others:
+                chosen = others[0]
+
+        self.locked_track_id = chosen.track_id
+        self.lock_state = 'LOCKED'
+        self.reid_gallery_hist = chosen.hist
+        self.reid_last_xy = chosen.pos_odom
         self.reid_lost_since = None
+        self._suppressed_tid = None
+        self.exit_dir = 1 if chosen.ry >= 0.0 else -1
+        return True, f'Target dikunci pada ID #{chosen.track_id} (jarak {chosen.rx:.2f} m).'
+
+    def _is_suppressed(self, tid: int, tr: PersonTrack, now: float) -> bool:
+        if now >= self._suppress_until:
+            return False
+        if tid == self._suppressed_tid:
+            return True
+        if self._suppressed_xy is not None:
+            if math.hypot(tr.pos_odom[0] - self._suppressed_xy[0], tr.pos_odom[1] - self._suppressed_xy[1]) < 0.70:
+                return True
+        return False
+
+    def step_klt_only(self, klt_cand: dict, now: float) -> dict:
+        """Pembaruan cepat 30 Hz di sela frame CNN menggunakan Depth-Gated KLT pada target terkunci."""
+        for tr in self.tracks.values():
+            tr.predict(now)
+
+        locked_tr = self.tracks.get(self.locked_track_id) if self.locked_track_id is not None else None
+        if self.lock_state == 'LOCKED' and locked_tr is not None and klt_cand is not None:
+            locked_tr.update(klt_cand, now, occluded=locked_tr.occluded, update_appearance=False)
+            self.reid_last_xy = locked_tr.pos_odom
+            self.reid_lost_since = None
+            if abs(locked_tr.ry) > 0.10:
+                self.exit_dir = 1 if locked_tr.ry >= 0.0 else -1
+
+        return self._build_output(now)
 
     def step(self, candidates: list, now: float) -> dict:
-        # 1. Prediksi Kalman semua track aktif
+        """Pembaruan penuh MOT saat hasil deteksi asinkron YOLOv8n selesai."""
         for tr in self.tracks.values():
             tr.predict(now)
 
@@ -200,19 +286,17 @@ class CrowdTracker:
         matched_t = set()
         matched_c = set()
 
-        # 2. Asosiasi global optimal (Hungarian Algorithm)
         if track_ids and candidates:
             cost_mat = np.full((len(track_ids), len(candidates)), 1e6, dtype=np.float64)
             for i, tid in enumerate(track_ids):
                 tr = self.tracks[tid]
-                dt_miss = max(0.05, now - tr.last_seen)
-                gate = min(self.gate_max, self.gate_base + 0.35 * dt_miss)
+                dt_miss = max(0.04, now - tr.last_seen)
+                gate = min(self.gate_max, self.gate_base + 0.40 * dt_miss)
                 for j, c in enumerate(candidates):
                     d_sp = math.hypot(c['odom'][0] - tr.pos_odom[0], c['odom'][1] - tr.pos_odom[1])
                     if d_sp > gate:
                         continue
                     sim = multipart_similarity(tr.hist, c['hist'])
-                    # Anti-ID-Switch ketat: jangan bypass kemiripan warna saat crossing dekat!
                     if tid == self.locked_track_id and sim < self.hist_min_sim:
                         continue
                     iou_val = box_iou(tr.box, c['box'])
@@ -227,17 +311,17 @@ class CrowdTracker:
                         (k != c_idx) and (box_iou(cand['box'], candidates[k]['box']) > self.occlusion_iou)
                         for k in range(len(candidates))
                     )
-                    self.tracks[tid].update(cand, now, occluded=occluded)
+                    self.tracks[tid].update(cand, now, occluded=occluded, update_appearance=True)
                     matched_t.add(tid)
                     matched_c.add(c_idx)
 
-        # 3. Track tak cocok -> tambah misses / hapus jika kadaluwarsa
         for tid in track_ids:
             if tid not in matched_t:
                 self.tracks[tid].misses += 1
+
         expired = [
             tid for tid, tr in self.tracks.items()
-            if (now - tr.last_seen) > (self.lock_timeout if tid == self.locked_track_id else 1.8)
+            if (now - tr.last_seen) > (self.search_timeout if tid == self.locked_track_id else 1.8)
         ]
         for tid in expired:
             if tid == self.locked_track_id:
@@ -245,91 +329,118 @@ class CrowdTracker:
                 self.locked_track_id = None
             del self.tracks[tid]
 
-        # 4. Kandidat baru -> buat track baru
         for j, cand in enumerate(candidates):
             if j not in matched_c:
                 tid = self.next_id
                 self.next_id += 1
                 self.tracks[tid] = PersonTrack(tid, cand, now)
 
-        # 5. Mesin keadaan target lock & Re-ID pasca-okulasi keramaian
-        out_state = self.lock_state
-        out_xy = None
+        # Evaluasi transisi 6-State FSM
         locked_track = self.tracks.get(self.locked_track_id) if self.locked_track_id is not None else None
 
-        if self.lock_state == 'UNLOCKED':
-            best_score = -1.0
-            best_tid = None
-            for tid, tr in self.tracks.items():
-                if tr.misses == 0 and tr.rx <= self.engage_max_dist and abs(tr.ry) <= self.engage_max_lat:
-                    score = tr.conf / ((1.0 + 2.8 * abs(tr.ry)) * (1.0 + 0.25 * tr.rx))
-                    if score > best_score:
-                        best_score, best_tid = score, tid
-            if best_tid is not None:
-                self.lock_state = 'ACQUIRING'
-                self.locked_track_id = best_tid
-                out_state = 'ACQUIRING'
+        if self.lock_state == 'STANDBY':
+            pass
+
+        elif self.lock_state == 'UNLOCKED':
+            if self.auto_engage:
+                best_score = -1.0
+                best_tid = None
+                for tid, tr in self.tracks.items():
+                    if self._is_suppressed(tid, tr, now):
+                        continue
+                    if tr.misses == 0 and tr.rx <= self.engage_max_dist and abs(tr.ry) <= self.engage_max_lat:
+                        score = tr.conf / ((1.0 + 2.8 * abs(tr.ry)) * (1.0 + 0.25 * tr.rx))
+                        if score > best_score:
+                            best_score, best_tid = score, tid
+                if best_tid is not None:
+                    self.lock_state = 'ACQUIRING'
+                    self.locked_track_id = best_tid
 
         elif self.lock_state == 'ACQUIRING':
             if locked_track is None or (now - locked_track.last_seen) > 1.1:
-                self.reset_lock()
-                out_state = 'UNLOCKED'
+                self.lock_state = 'UNLOCKED' if self.auto_engage else 'STANDBY'
+                self.locked_track_id = None
             elif locked_track.hits >= self.lock_acquire_frames:
                 self.lock_state = 'LOCKED'
                 self.reid_gallery_hist = locked_track.hist
                 self.reid_last_xy = locked_track.pos_odom
                 self.reid_lost_since = None
-                out_state = 'LOCKED'
-                out_xy = locked_track.pos_odom
+                self.exit_dir = 1 if locked_track.ry >= 0.0 else -1
 
-        elif self.lock_state == 'LOCKED':
+        elif self.lock_state in ('LOCKED', 'PREDICT', 'SEARCHING'):
             if locked_track is not None and locked_track.misses == 0:
-                out_xy = locked_track.pos_odom
-                self.reid_last_xy = out_xy
+                self.lock_state = 'LOCKED'
+                self.reid_last_xy = locked_track.pos_odom
                 self.reid_lost_since = None
+                if abs(locked_track.ry) > 0.10:
+                    self.exit_dir = 1 if locked_track.ry >= 0.0 else -1
                 if not locked_track.occluded:
                     self.reid_gallery_hist = blend_multipart_hist(self.reid_gallery_hist, locked_track.hist, alpha=0.10)
-                out_state = 'LOCKED'
             else:
-                # Coba Re-ID terhadap track aktif baru jika target muncul lagi dari balik keramaian
-                reid_tid = self._try_reid(now)
+                if self.reid_lost_since is None:
+                    self.reid_lost_since = locked_track.last_seen if locked_track is not None else now
+                dt_lost = now - self.reid_lost_since
+
+                # Coba Re-ID (gerbang spasial diperlebar selama mode SEARCHING aktif)
+                reid_tid = self._try_reid(wide_search=(dt_lost > self.predict_timeout))
                 if reid_tid is not None:
                     self.locked_track_id = reid_tid
                     locked_track = self.tracks[reid_tid]
-                    out_xy = locked_track.pos_odom
-                    self.reid_last_xy = out_xy
+                    self.lock_state = 'LOCKED'
+                    self.reid_last_xy = locked_track.pos_odom
                     self.reid_lost_since = None
-                    out_state = 'LOCKED'
-                elif locked_track is not None and (now - locked_track.last_seen) <= self.predict_timeout:
-                    out_xy = locked_track.pos_odom
-                    out_state = 'PREDICT'
+                elif dt_lost <= self.predict_timeout and locked_track is not None:
+                    self.lock_state = 'PREDICT'
+                elif dt_lost <= self.search_timeout:
+                    self.lock_state = 'SEARCHING'
                 else:
-                    lost_ref = locked_track.last_seen if locked_track is not None else (self.reid_lost_since or now)
-                    if (now - lost_ref) > self.lock_timeout:
-                        self.reset_lock()
-                        out_state = 'UNLOCKED'
-                    else:
-                        out_state = 'LOST'
+                    # Target tidak ditemukan setelah pencarian aktif selesai -> auto-release bersih
+                    self.locked_track_id = None
+                    self.reid_gallery_hist = None
+                    self.reid_last_xy = None
+                    self.reid_lost_since = None
+                    self.lock_state = 'UNLOCKED' if self.auto_engage else 'STANDBY'
 
+        return self._build_output(now)
+
+    def _build_output(self, now: float) -> dict:
+        locked_tr = self.tracks.get(self.locked_track_id) if self.locked_track_id is not None else None
+        out_xy = None
+        out_vel = (0.0, 0.0)
+        is_lkp = False
+
+        if self.lock_state in ('LOCKED', 'PREDICT') and locked_tr is not None:
+            out_xy = locked_tr.pos_odom
+            out_vel = locked_tr.vel_odom
+        elif self.lock_state == 'SEARCHING' and self.reid_last_xy is not None:
+            out_xy = self.reid_last_xy
+            is_lkp = True
+
+        search_elapsed = (now - self.reid_lost_since) if (self.reid_lost_since is not None) else 0.0
         return {
-            'state': out_state,
+            'state': self.lock_state,
             'target_id': self.locked_track_id or 0,
             'target_xy': out_xy,
-            'locked_track': self.tracks.get(self.locked_track_id) if self.locked_track_id else None,
+            'target_vel': out_vel,
+            'is_lkp': is_lkp,
+            'exit_dir': self.exit_dir,
+            'search_elapsed': search_elapsed,
+            'locked_track': locked_tr,
             'tracks': list(self.tracks.values()),
-            'crowd_count': sum(1 for tr in self.tracks.values() if tr.misses == 0),
+            'crowd_count': sum(1 for tr in self.tracks.values() if (now - tr.last_seen) <= 0.35),
         }
 
-    def _try_reid(self, now: float):
+    def _try_reid(self, wide_search: bool = False):
         if self.reid_gallery_hist is None or self.reid_last_xy is None:
             return None
         best_sim = self.reid_min_sim
         best_tid = None
+        max_dist = 2.90 if wide_search else (self.gate_max * 1.25)
         for tid, tr in self.tracks.items():
             if tr.misses > 0 or tid == self.locked_track_id:
                 continue
             d = math.hypot(tr.pos_odom[0] - self.reid_last_xy[0], tr.pos_odom[1] - self.reid_last_xy[1])
-            if d > self.gate_max * 1.25:
+            if d > max_dist:
                 continue
             sim = multipart_similarity(self.reid_gallery_hist, tr.hist)
             if sim > best_sim:
