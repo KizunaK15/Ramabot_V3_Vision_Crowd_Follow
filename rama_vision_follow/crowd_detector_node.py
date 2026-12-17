@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""Node ROS 2 Persepsi D435-Only: Deteksi Manusia + Crowd Tracking + Depth Obstacle Shield.
+"""Node ROS 2 Persepsi D435-Only Teroptimasi (Async Latest-Frame Worker + Lazy Depth).
 
-Publikasi:
-  - /human_detection/target_pose            (PoseStamped, frame odom)
-  - /human_detection/lock_status            (String: STATE:ID=<id>:crowd=<n>)
-  - /human_detection/obstacle_clearance     (Vector3: x=left, y=center, z=right [m])
-  - /human_detection/stats                  (String JSON: fps, infer_ms, backend, crowd, clearance)
-  - /human_detection/marker                 (MarkerArray: seluruh track keramaian + target terkunci)
-  - /human_detection/debug_image/compressed (CompressedImage JPEG)
+Optimasi Khusus NVIDIA Jetson Xavier NX (15W 6-Core):
+  1. Lazy Depth Conversion: depth_cb hanya menyimpan pointer pesan mentah (0 alokasi sia-sia @ 15 Hz).
+  2. Dedicated Inference Worker Thread: color_cb tidak pernah memblokir executor rclpy, selalu
+     mengambil frame terbaru (zero queue lag), mendongkrak throughput dari ~3.9 FPS ke batas murni model.
 """
 import json
 import os
+import threading
 import time
 
 import cv2
@@ -40,7 +38,6 @@ class CrowdDetectorNode(Node):
         super().__init__('crowd_detector')
         p = self.declare_parameter
 
-        # Topik & frame
         self.color_topic = p('color_topic', '/camera/camera/color/image_raw').value
         self.depth_topic = p('depth_topic', '/camera/camera/aligned_depth_to_color/image_raw').value
         self.info_topic = p('info_topic', '/camera/camera/color/camera_info').value
@@ -48,14 +45,17 @@ class CrowdDetectorNode(Node):
         self.odom_frame = p('odom_frame', 'odom').value
         self.camera_frame_override = p('camera_frame', '').value
 
-        # Model & akselerasi Jetson
         pkg_models = os.path.join(get_package_share_directory('rama_vision_follow'), 'models')
-        onnx_path = p('onnx_path', os.path.join(pkg_models, 'yolov8n.onnx')).value
+        model_name = p('model_name', 'yolov8n_320.onnx').value
+        default_onnx = os.path.join(pkg_models, model_name)
+        if not os.path.exists(default_onnx):
+            default_onnx = os.path.join(pkg_models, 'yolov8n.onnx')
+        onnx_path = p('onnx_path', '').value or default_onnx
         engine_path = p('engine_path', os.path.join(pkg_models, 'yolov8n_fp16.engine')).value
         self.backend = YOLOv8PersonBackend(
             onnx_path=onnx_path,
             engine_path=engine_path,
-            input_size=int(p('input_size', 416).value),
+            input_size=int(p('input_size', 320).value),
             conf_thresh=float(p('conf_threshold', 0.38).value),
             nms_thresh=float(p('nms_threshold', 0.45).value),
             use_tensorrt=bool(p('use_tensorrt', True).value),
@@ -63,7 +63,6 @@ class CrowdDetectorNode(Node):
             num_threads=int(p('num_threads', 4).value),
         )
 
-        # Jarak & geometri D435
         self.min_dist = float(p('min_distance', 0.35).value)
         self.max_dist = float(p('max_distance', 4.20).value)
         self.min_height = float(p('min_height', 0.25).value)
@@ -71,7 +70,6 @@ class CrowdDetectorNode(Node):
         self.depth_scale = float(p('depth_scale', 1.0).value)
         self.depth_offset = float(p('depth_offset', 0.0).value)
 
-        # Crowd Tracker & Depth Obstacle Shield
         self.tracker = CrowdTracker(
             lock_acquire_frames=int(p('lock_acquire_frames', 3).value),
             lock_timeout=float(p('lock_timeout', 4.0).value),
@@ -93,7 +91,13 @@ class CrowdDetectorNode(Node):
         )
 
         self.bridge = CvBridge()
-        self.latest_depth = None
+        self._lock = threading.Lock()
+        self._frame_event = threading.Event()
+        self._running = True
+        self._raw_color_msg = None
+        self._raw_depth_msg = None
+        self._reset_requested = False
+
         self.K = None
         self.T_base_cam = None
         self.cam_frame = None
@@ -117,12 +121,22 @@ class CrowdDetectorNode(Node):
         self.pub_debug = self.create_publisher(CompressedImage, '/human_detection/debug_image/compressed', 1)
         self.create_service(Trigger, '/human_detection/reset_lock', self.reset_cb)
 
+        self._worker = threading.Thread(target=self._worker_loop, daemon=True)
+        self._worker.start()
+
         self.get_logger().info(
-            f'CrowdDetectorNode aktif | backend={self.backend.backend_name} | input={self.backend.input_size}'
+            f'CrowdDetectorNode (Async) aktif | backend={self.backend.backend_name} | input={self.backend.input_size}'
         )
 
+    def stop_worker(self):
+        self._running = False
+        self._frame_event.set()
+        if self._worker.is_alive():
+            self._worker.join(timeout=1.0)
+
     def reset_cb(self, _req, res):
-        self.tracker.reset_lock()
+        with self._lock:
+            self._reset_requested = True
         res.success = True
         res.message = 'Target lock di-reset ke UNLOCKED.'
         return res
@@ -132,31 +146,40 @@ class CrowdDetectorNode(Node):
             self.K = (msg.k[0], msg.k[4], msg.k[2], msg.k[5])
 
     def depth_cb(self, msg: Image):
+        with self._lock:
+            self._raw_depth_msg = msg
+
+    def color_cb(self, msg: Image):
+        with self._lock:
+            self._raw_color_msg = msg
+        self._frame_event.set()
+
+    def _decode_depth(self, depth_msg: Image):
         try:
-            if msg.encoding == '16UC1':
-                self.latest_depth = self.bridge.imgmsg_to_cv2(msg, '16UC1').astype(np.float32) / 1000.0
-            else:
-                self.latest_depth = self.bridge.imgmsg_to_cv2(msg, '32FC1')
+            if depth_msg.encoding == '16UC1':
+                return self.bridge.imgmsg_to_cv2(depth_msg, '16UC1').astype(np.float32) * 0.001
+            return self.bridge.imgmsg_to_cv2(depth_msg, '32FC1')
         except Exception as e:
             self.get_logger().warn(f'Gagal konversi depth: {e}', throttle_duration_sec=5.0)
+            return None
 
     def lookup(self, target: str, source: str, stamp):
         try:
-            return tf_to_matrix(self.tf_buffer.lookup_transform(target, source, stamp, timeout=Duration(seconds=0.03)))
+            return tf_to_matrix(self.tf_buffer.lookup_transform(target, source, stamp, timeout=Duration(seconds=0.02)))
         except Exception:
             try:
                 return tf_to_matrix(self.tf_buffer.lookup_transform(target, source, Time()))
             except Exception:
                 return None
 
-    def project_candidate(self, frame, box, T_odom_base):
+    def project_candidate(self, frame, depth_m, box, T_odom_base):
         x, y, w, h = box
-        dh, dw = self.latest_depth.shape[:2]
+        dh, dw = depth_m.shape[:2]
         fh, fw = frame.shape[:2]
         sx, sy = dw / float(fw), dh / float(fh)
         u1, u2 = int((x + 0.36 * w) * sx), int((x + 0.64 * w) * sx)
         v1, v2 = int((y + 0.22 * h) * sy), int((y + 0.55 * h) * sy)
-        roi = self.latest_depth[max(0, v1):max(v1 + 2, v2), max(0, u1):max(u1 + 2, u2)]
+        roi = depth_m[max(0, v1):max(v1 + 2, v2), max(0, u1):max(u1 + 2, u2)]
         valid = roi[np.isfinite(roi) & (roi > self.min_dist) & (roi < self.max_dist)]
         if valid.size < 8:
             return None
@@ -178,89 +201,107 @@ class CrowdDetectorNode(Node):
             'hist': compute_multipart_hist(frame, box),
         }
 
-    def color_cb(self, msg: Image):
-        if self.latest_depth is None or self.K is None:
-            return
-        if self.T_base_cam is None:
-            self.cam_frame = self.camera_frame_override or msg.header.frame_id
-            self.T_base_cam = self.lookup(self.base_frame, self.cam_frame, Time())
+    def _worker_loop(self):
+        while self._running and rclpy.ok():
+            if not self._frame_event.wait(timeout=0.2):
+                continue
+            self._frame_event.clear()
+
+            with self._lock:
+                msg = self._raw_color_msg
+                depth_msg = self._raw_depth_msg
+                self._raw_color_msg = None
+                do_reset = self._reset_requested
+                self._reset_requested = False
+
+            if do_reset:
+                self.tracker.reset_lock()
+            if msg is None or depth_msg is None or self.K is None:
+                continue
+
             if self.T_base_cam is None:
-                self.get_logger().warn(f'Menunggu TF {self.base_frame} -> {self.cam_frame}', throttle_duration_sec=3.0)
-                return
+                self.cam_frame = self.camera_frame_override or msg.header.frame_id
+                self.T_base_cam = self.lookup(self.base_frame, self.cam_frame, Time())
+                if self.T_base_cam is None:
+                    self.get_logger().warn(f'Menunggu TF {self.base_frame} -> {self.cam_frame}', throttle_duration_sec=3.0)
+                    continue
 
-        T_odom_base = self.lookup(self.odom_frame, self.base_frame, Time.from_msg(msg.header.stamp))
-        if T_odom_base is None:
-            self.pub_status.publish(String(data='NO_ODOM:ID=0:crowd=0'))
-            return
+            T_odom_base = self.lookup(self.odom_frame, self.base_frame, Time.from_msg(msg.header.stamp))
+            if T_odom_base is None:
+                self.pub_status.publish(String(data='NO_ODOM:ID=0:crowd=0'))
+                continue
 
-        frame = self.bridge.imgmsg_to_cv2(msg, 'bgr8')
-        now = time.monotonic()
+            depth_m = self._decode_depth(depth_msg)
+            if depth_m is None:
+                continue
 
-        t0 = time.perf_counter()
-        raw_dets = self.backend.detect_persons(frame)
-        infer_ms = (time.perf_counter() - t0) * 1000.0
+            frame = self.bridge.imgmsg_to_cv2(msg, 'bgr8')
+            now = time.monotonic()
 
-        cands = []
-        for d in raw_dets:
-            c = self.project_candidate(frame, d['box'], T_odom_base)
-            if c is not None:
-                c['conf'] = d['conf']
-                cands.append(c)
+            t0 = time.perf_counter()
+            raw_dets = self.backend.detect_persons(frame)
+            infer_ms = (time.perf_counter() - t0) * 1000.0
 
-        res = self.tracker.step(cands, now)
-        state = res['state']
-        tid = res['target_id']
-        locked_tr = res['locked_track']
+            cands = []
+            for d in raw_dets:
+                c = self.project_candidate(frame, depth_m, d['box'], T_odom_base)
+                if c is not None:
+                    c['conf'] = d['conf']
+                    cands.append(c)
 
-        # Evaluasi Depth Obstacle Shield (masking target terkunci)
-        target_box = locked_tr.box if (locked_tr is not None and locked_tr.misses == 0) else None
-        clr_l, clr_c, clr_r = self.shield.evaluate(
-            self.latest_depth, self.K, self.T_base_cam, target_box=target_box, color_shape=frame.shape
-        )
-        clr_msg = Vector3()
-        clr_msg.x = float(min(clr_l, 9.99))
-        clr_msg.y = float(min(clr_c, 9.99))
-        clr_msg.z = float(min(clr_r, 9.99))
-        self.pub_clearance.publish(clr_msg)
+            res = self.tracker.step(cands, now)
+            state = res['state']
+            tid = res['target_id']
+            locked_tr = res['locked_track']
 
-        if res['target_xy'] is not None:
-            ps = PoseStamped()
-            ps.header.stamp = msg.header.stamp
-            ps.header.frame_id = self.odom_frame
-            ps.pose.position.x = float(res['target_xy'][0])
-            ps.pose.position.y = float(res['target_xy'][1])
-            ps.pose.orientation.w = 1.0
-            self.pub_pose.publish(ps)
+            target_box = locked_tr.box if (locked_tr is not None and locked_tr.misses == 0) else None
+            clr_l, clr_c, clr_r = self.shield.evaluate(
+                depth_m, self.K, self.T_base_cam, target_box=target_box, color_shape=frame.shape
+            )
+            clr_msg = Vector3()
+            clr_msg.x = float(min(clr_l, 9.99))
+            clr_msg.y = float(min(clr_c, 9.99))
+            clr_msg.z = float(min(clr_r, 9.99))
+            self.pub_clearance.publish(clr_msg)
 
-        self.pub_status.publish(String(data=f'{state}:ID={tid}:crowd={res["crowd_count"]}'))
-        self._publish_markers(msg.header.stamp, res['tracks'], tid, state)
+            if res['target_xy'] is not None:
+                ps = PoseStamped()
+                ps.header.stamp = msg.header.stamp
+                ps.header.frame_id = self.odom_frame
+                ps.pose.position.x = float(res['target_xy'][0])
+                ps.pose.position.y = float(res['target_xy'][1])
+                ps.pose.orientation.w = 1.0
+                self.pub_pose.publish(ps)
 
-        self.fps_n += 1
-        if now - self.fps_t >= 1.0:
-            self.fps = self.fps_n / (now - self.fps_t)
-            self.fps_n = 0
-            self.fps_t = now
+            self.pub_status.publish(String(data=f'{state}:ID={tid}:crowd={res["crowd_count"]}'))
+            self._publish_markers(msg.header.stamp, res['tracks'], tid, state)
 
-        stats = {
-            't': round(time.time(), 3),
-            'state': state,
-            'target_id': tid,
-            'crowd': res['crowd_count'],
-            'infer_ms': round(infer_ms, 1),
-            'fps': round(self.fps, 1),
-            'backend': self.backend.backend_name,
-            'clr_l': round(clr_msg.x, 2),
-            'clr_c': round(clr_msg.y, 2),
-            'clr_r': round(clr_msg.z, 2),
-        }
-        if locked_tr is not None:
-            stats['dist'] = round(locked_tr.rx, 3)
-            stats['lat'] = round(locked_tr.ry, 3)
-            stats['occluded'] = bool(locked_tr.occluded)
-        self.pub_stats.publish(String(data=json.dumps(stats)))
+            self.fps_n += 1
+            if now - self.fps_t >= 1.0:
+                self.fps = self.fps_n / (now - self.fps_t)
+                self.fps_n = 0
+                self.fps_t = now
 
-        if self.pub_debug.get_subscription_count() > 0:
-            self._publish_debug(frame, msg.header, res['tracks'], tid, state, infer_ms, clr_msg)
+            stats = {
+                't': round(time.time(), 3),
+                'state': state,
+                'target_id': tid,
+                'crowd': res['crowd_count'],
+                'infer_ms': round(infer_ms, 1),
+                'fps': round(self.fps, 1),
+                'backend': self.backend.backend_name,
+                'clr_l': round(clr_msg.x, 2),
+                'clr_c': round(clr_msg.y, 2),
+                'clr_r': round(clr_msg.z, 2),
+            }
+            if locked_tr is not None:
+                stats['dist'] = round(locked_tr.rx, 3)
+                stats['lat'] = round(locked_tr.ry, 3)
+                stats['occluded'] = bool(locked_tr.occluded)
+            self.pub_stats.publish(String(data=json.dumps(stats)))
+
+            if self.pub_debug.get_subscription_count() > 0:
+                self._publish_debug(frame, msg.header, res['tracks'], tid, state, infer_ms, clr_msg)
 
     def _publish_markers(self, stamp, tracks, target_id, state):
         arr = MarkerArray()
@@ -298,19 +339,26 @@ class CrowdDetectorNode(Node):
                 occ = ' [OCC]' if tr.occluded else ''
                 cv2.putText(
                     frame, f'{state} #{tr.track_id} {tr.rx:.2f}m{occ}',
-                    (max(4, x), max(18, y - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 2
+                    (max(4, x), max(46, y - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 2
                 )
             else:
                 cv2.rectangle(frame, (x, y), (x + w, y + h), (160, 160, 160), 1)
                 cv2.putText(
                     frame, f'CROWD #{tr.track_id} {tr.rx:.2f}m',
-                    (max(4, x), max(16, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (190, 190, 190), 1
+                    (max(4, x), max(46, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (190, 190, 190), 1
                 )
 
+        short_be = self.backend.backend_name.replace('ExecutionProvider', '').replace('ORT_', '')
+        cv2.rectangle(frame, (0, 0), (frame.shape[1], 36), (15, 20, 28), -1)
         cv2.putText(
             frame,
-            f'{state} | {self.backend.backend_name} | {infer_ms:.0f}ms ({self.fps:.1f}fps) | CLR L:{clr.x:.1f} C:{clr.y:.1f} R:{clr.z:.1f}',
-            (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 2
+            f'{state} ID:{target_id} | {short_be} {infer_ms:.0f}ms ({self.fps:.1f}fps)',
+            (6, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA
+        )
+        cv2.putText(
+            frame,
+            f'CLEARANCE [m]  L:{clr.x:.2f}  C:{clr.y:.2f}  R:{clr.z:.2f}',
+            (6, 31), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (120, 230, 255), 1, cv2.LINE_AA
         )
         ok, enc = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
         if ok:
@@ -327,6 +375,7 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
+        node.stop_worker()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

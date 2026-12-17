@@ -6,8 +6,9 @@ crowd_detector:
     info_topic: /camera/camera/color/camera_info
     base_frame: base_footprint
     odom_frame: odom
-    # Optimasi Jetson Xavier NX (15W 6-Core): prioritas TensorRT FP16 -> ORT CUDA -> ORT CPU
-    input_size: 416
+    # Optimasi Jetson Xavier NX (15W 6-Core): 320x320 ONNX (2.2 GFLOPs) + Async Latest-Frame Worker
+    model_name: yolov8n_320.onnx
+    input_size: 320
     conf_threshold: 0.38
     nms_threshold: 0.45
     use_tensorrt: true

@@ -1,17 +1,17 @@
 """Master Launch RAMABOT V3 Mode 3: D435-Only Human Following + Crowd Tracking.
 
 1) Tes aman (robot diam, hanya deteksi + crowd tracking + depth shield):
-   ros2 launch rama_vision_follow d435_crowd_follow_launch.py cam_x:=0.10 cam_z:=1.25 cam_pitch_deg:=15
+   ros2 launch rama_vision_follow d435_crowd_follow_launch.py cam_x:=0.10 cam_z:=0.90 cam_pitch_deg:=0.0
 
 2) Mode aktif (robot bergerak mengikuti target terkunci):
-   ros2 launch rama_vision_follow d435_crowd_follow_launch.py follower:=true cam_x:=0.10 cam_z:=1.25 cam_pitch_deg:=15
+   ros2 launch rama_vision_follow d435_crowd_follow_launch.py follower:=true cam_x:=0.10 cam_z:=0.90 cam_pitch_deg:=0.0
 """
 import math
 import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
@@ -38,26 +38,33 @@ def make_nodes(context):
         ],
     ))
 
-    # 2. Intel RealSense D435 (aligned depth only, pointcloud off demi hemat CPU Jetson)
+    # 2. Intel RealSense D435 (isolasi argumen agar rs_launch.py tidak mengeluarkan warning cam_x/cam_z)
     if lc('camera') == 'true':
         rs_launch = os.path.join(get_package_share_directory('realsense2_camera'), 'launch', 'rs_launch.py')
-        actions.append(IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(rs_launch),
-            launch_arguments={
-                'camera_namespace': 'camera',
-                'camera_name': 'camera',
-                'depth_module.depth_profile': lc('profile'),
-                'rgb_camera.color_profile': lc('profile'),
-                'depth_module.profile': lc('profile'),
-                'rgb_camera.profile': lc('profile'),
-                'align_depth.enable': 'true',
-                'pointcloud.enable': 'false',
-                'spatial_filter.enable': 'true',
-                'temporal_filter.enable': 'true',
-                'enable_gyro': 'false',
-                'enable_accel': 'false',
-                'publish_tf': 'true',
-            }.items(),
+        rs_profile = lc('profile')
+        actions.append(GroupAction(
+            scoped=True,
+            forwarding=False,
+            actions=[
+                IncludeLaunchDescription(
+                    PythonLaunchDescriptionSource(rs_launch),
+                    launch_arguments={
+                        'camera_namespace': 'camera',
+                        'camera_name': 'camera',
+                        'depth_module.depth_profile': rs_profile,
+                        'rgb_camera.color_profile': rs_profile,
+                        'depth_module.profile': rs_profile,
+                        'rgb_camera.profile': rs_profile,
+                        'align_depth.enable': 'true',
+                        'pointcloud.enable': 'false',
+                        'spatial_filter.enable': 'true',
+                        'temporal_filter.enable': 'true',
+                        'enable_gyro': 'false',
+                        'enable_accel': 'false',
+                        'publish_tf': 'true',
+                    }.items(),
+                )
+            ],
         ))
 
     # 3. Integrasi langsung dengan mapping_odom_bridge.py milik RAMABOT V3 (/dev/m5stack)
@@ -109,8 +116,8 @@ def generate_launch_description():
     args = [
         DeclareLaunchArgument('cam_x', default_value='0.10'),
         DeclareLaunchArgument('cam_y', default_value='0.0'),
-        DeclareLaunchArgument('cam_z', default_value='1.25'),
-        DeclareLaunchArgument('cam_pitch_deg', default_value='15.0'),
+        DeclareLaunchArgument('cam_z', default_value='0.90'),
+        DeclareLaunchArgument('cam_pitch_deg', default_value='0.0'),
         DeclareLaunchArgument('cam_yaw_deg', default_value='0.0'),
         DeclareLaunchArgument('profile', default_value='424x240x15'),
         DeclareLaunchArgument('camera', default_value='true'),

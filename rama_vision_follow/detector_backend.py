@@ -91,7 +91,10 @@ class YOLOv8PersonBackend:
             providers = ['CUDAExecutionProvider', 'CPUExecutionProvider']
 
         self._ort_sess = ort.InferenceSession(onnx_path, sess_options=so, providers=providers)
-        self._ort_in = self._ort_sess.get_inputs()[0].name
+        in_meta = self._ort_sess.get_inputs()[0]
+        self._ort_in = in_meta.name
+        if len(in_meta.shape) == 4 and isinstance(in_meta.shape[2], int) and in_meta.shape[2] > 0:
+            self.input_size = int(in_meta.shape[2])
         self.backend_name = f"ORT_{self._ort_sess.get_providers()[0]}"
 
     def _preprocess(self, frame: np.ndarray):
@@ -103,8 +106,9 @@ class YOLOv8PersonBackend:
 
         canvas = np.full((self.input_size, self.input_size, 3), 114, dtype=np.uint8)
         canvas[py:py + nh, px:px + nw] = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
-        rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
-        blob = np.ascontiguousarray(rgb.astype(np.float32).transpose(2, 0, 1)[None] / 255.0)
+        blob = cv2.dnn.blobFromImage(
+            canvas, 1.0 / 255.0, (self.input_size, self.input_size), swapRB=True, crop=False
+        )
         return blob, scale, px, py, w0, h0
 
     def detect_persons(self, frame: np.ndarray) -> list:

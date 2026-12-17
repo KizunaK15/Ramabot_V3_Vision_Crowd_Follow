@@ -271,7 +271,7 @@ class CrowdTracker:
                 out_state = 'ACQUIRING'
 
         elif self.lock_state == 'ACQUIRING':
-            if locked_track is None or (now - locked_track.last_seen) > 0.6:
+            if locked_track is None or (now - locked_track.last_seen) > 1.1:
                 self.reset_lock()
                 out_state = 'UNLOCKED'
             elif locked_track.hits >= self.lock_acquire_frames:
