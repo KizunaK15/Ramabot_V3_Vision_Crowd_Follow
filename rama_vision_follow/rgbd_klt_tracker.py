@@ -65,10 +65,11 @@ class DepthGatedKLTTracker:
         pts[:, 0] += x1
         pts[:, 1] += y1
 
-        # Saring hanya titik yang benar-benar berada pada permukaan 3D tubuh target
+        # Saring hanya titik yang benar-benar berada pada permukaan 3D tubuh target (mendukung uint16 mm maupun float32 m)
         du = np.clip((pts[:, 0] * sx).astype(np.int32), 0, dw - 1)
         dv = np.clip((pts[:, 1] * sy).astype(np.int32), 0, dh - 1)
-        z_vals = depth_m[dv, du]
+        raw_z = depth_m[dv, du]
+        z_vals = raw_z.astype(np.float32) * 0.001 if depth_m.dtype == np.uint16 else raw_z
         valid = np.isfinite(z_vals) & (z_vals > 0.30) & (np.abs(z_vals - ref_depth) <= self.depth_gate_m)
         pts = pts[valid]
         if len(pts) < self.min_inliers:
@@ -123,7 +124,8 @@ class DepthGatedKLTTracker:
 
         du_idx = np.clip((p1_g[:, 0] * sx).astype(np.int32), 0, dw - 1)
         dv_idx = np.clip((p1_g[:, 1] * sy).astype(np.int32), 0, dh - 1)
-        z1 = depth_m[dv_idx, du_idx]
+        raw_z1 = depth_m[dv_idx, du_idx]
+        z1 = raw_z1.astype(np.float32) * 0.001 if depth_m.dtype == np.uint16 else raw_z1
         depth_ok = np.isfinite(z1) & (z1 > 0.30) & (np.abs(z1 - self.ref_depth) <= self.depth_gate_m)
         p0_g, p1_g, z1_ok = p0_g[depth_ok], p1_g[depth_ok], z1[depth_ok]
 

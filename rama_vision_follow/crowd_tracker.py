@@ -147,8 +147,9 @@ class PersonTrack:
         if update_appearance and (not occluded) and cand.get('hist') is not None:
             self.hist = blend_multipart_hist(self.hist, cand['hist'], alpha=0.14)
 
-        # Reset timer diam apabila target benar-benar berpindah melampaui radius stasioner
-        if math.hypot(self.x[0] - self.anchor_odom[0], self.x[1] - self.anchor_odom[1]) > self.idle_radius:
+        # Reset timer diam apabila target benar-benar berpindah melampaui radius stasioner (adaptif thd noise depth jarak jauh)
+        eff_idle_rad = self.idle_radius + 0.06 * max(0.0, self.rx - 1.20)
+        if math.hypot(self.x[0] - self.anchor_odom[0], self.x[1] - self.anchor_odom[1]) > eff_idle_rad:
             self.anchor_odom = (float(self.x[0]), float(self.x[1]))
             self.anchor_since = now
 

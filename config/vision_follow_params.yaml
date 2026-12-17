@@ -14,8 +14,9 @@ crowd_detector:
     nms_threshold: 0.45
     use_tensorrt: true
     use_cuda: true
-    num_threads: 3
-    debug_max_hz: 15.0
+    num_threads: 2
+    debug_max_hz: 12.0
+    shield_max_hz: 5.0
     # 30 Hz Inter-Frame 3D Depth-Gated KLT Optical Flow
     klt_max_corners: 28
     klt_depth_gate_m: 0.34

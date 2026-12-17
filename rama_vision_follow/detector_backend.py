@@ -6,6 +6,8 @@ Optimasi kunci untuk kamera 16:9 (424x240 @ 30 Hz) pada NVIDIA Jetson Xavier NX:
   - Prioritas otomatis: TensorRT FP16 -> ONNX Runtime CUDA -> ONNX Runtime CPU (SIMD blobFromImage).
 """
 import os
+os.environ.setdefault('OMP_WAIT_POLICY', 'PASSIVE')
+os.environ.setdefault('OMP_NUM_THREADS', '2')
 import cv2
 import numpy as np
 
@@ -92,6 +94,11 @@ class YOLOv8PersonBackend:
         so.inter_op_num_threads = 1
         so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        try:
+            so.add_session_config_entry('session.intra_op.allow_spinning', '0')
+            so.add_session_config_entry('session.inter_op.allow_spinning', '0')
+        except Exception:
+            pass
 
         avail = ort.get_available_providers()
         providers = ['CPUExecutionProvider']

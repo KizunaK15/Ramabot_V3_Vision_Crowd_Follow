@@ -62,7 +62,7 @@ class CrowdDetectorNode(Node):
             nms_thresh=float(p('nms_threshold', 0.45).value),
             use_tensorrt=bool(p('use_tensorrt', True).value),
             use_cuda=bool(p('use_cuda', True).value),
-            num_threads=int(p('num_threads', 3).value),
+            num_threads=int(p('num_threads', 2).value),
         )
 
         self.min_dist = float(p('min_distance', 0.35).value)
@@ -71,7 +71,8 @@ class CrowdDetectorNode(Node):
         self.max_height = float(p('max_height', 1.85).value)
         self.depth_scale = float(p('depth_scale', 1.0).value)
         self.depth_offset = float(p('depth_offset', 0.0).value)
-        self.debug_max_hz = float(p('debug_max_hz', 15.0).value)
+        self.debug_max_hz = float(p('debug_max_hz', 12.0).value)
+        self.shield_max_hz = float(p('shield_max_hz', 5.0).value)
 
         self.tracker = CrowdTracker(
             lock_acquire_frames=int(p('lock_acquire_frames', 2).value),
@@ -128,6 +129,10 @@ class CrowdDetectorNode(Node):
         self._follower_state = 'IDLE'
         self._lidar_clr = None
         self._last_debug_t = 0.0
+        self._last_shield_t = 0.0
+        self._cached_clr = (9.99, 9.99, 9.99)
+        self._cached_depth_arr = None
+        self._cached_depth_id = None
 
         self.K = None
         self.T_base_cam = None
@@ -230,10 +235,18 @@ class CrowdDetectorNode(Node):
         self._track_event.set()
 
     def _decode_depth(self, depth_msg: Image):
+        """Zero-copy uint16 view (0.005 ms, tanpa alokasi float32 424x240 penuh) + cache per pesan."""
+        msg_id = id(depth_msg)
+        if msg_id == self._cached_depth_id and self._cached_depth_arr is not None:
+            return self._cached_depth_arr
         try:
             if depth_msg.encoding == '16UC1':
-                return self.bridge.imgmsg_to_cv2(depth_msg, '16UC1').astype(np.float32) * 0.001
-            return self.bridge.imgmsg_to_cv2(depth_msg, '32FC1')
+                arr = np.frombuffer(depth_msg.data, dtype=np.uint16).reshape(depth_msg.height, depth_msg.width)
+            else:
+                arr = self.bridge.imgmsg_to_cv2(depth_msg, '32FC1')
+            self._cached_depth_id = msg_id
+            self._cached_depth_arr = arr
+            return arr
         except Exception as e:
             self.get_logger().warn(f'Gagal konversi depth: {e}', throttle_duration_sec=5.0)
             return None
@@ -256,7 +269,8 @@ class CrowdDetectorNode(Node):
         sx, sy = dw / float(fw), dh / float(fh)
         u1, u2 = int((x + 0.35 * w) * sx), int((x + 0.65 * w) * sx)
         v1, v2 = int((y + 0.22 * h) * sy), int((y + 0.56 * h) * sy)
-        roi = depth_m[max(0, v1):max(v1 + 2, v2), max(0, u1):max(u1 + 2, u2)]
+        roi_raw = depth_m[max(0, v1):max(v1 + 2, v2), max(0, u1):max(u1 + 2, u2)]
+        roi = roi_raw.astype(np.float32) * 0.001 if depth_m.dtype == np.uint16 else roi_raw
         valid = roi[np.isfinite(roi) & (roi > self.min_dist) & (roi < self.max_dist)]
         if valid.size < 6:
             return None
@@ -379,9 +393,12 @@ class CrowdDetectorNode(Node):
             locked_tr = res['locked_track']
 
             target_box = locked_tr.box if (locked_tr is not None and locked_tr.misses <= 3) else None
-            clr_l, clr_c, clr_r = self.shield.evaluate(
-                depth_m, self.K, self.T_base_cam, target_box=target_box, color_shape=frame.shape
-            )
+            if (now - self._last_shield_t) >= (1.0 / max(self.shield_max_hz, 1.0)):
+                self._last_shield_t = now
+                self._cached_clr = self.shield.evaluate(
+                    depth_m, self.K, self.T_base_cam, target_box=target_box, color_shape=frame.shape
+                )
+            clr_l, clr_c, clr_r = self._cached_clr
             clr_msg = Vector3()
             clr_msg.x = float(min(clr_l, 9.99))
             clr_msg.y = float(min(clr_c, 9.99))

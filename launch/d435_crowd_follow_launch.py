@@ -94,10 +94,11 @@ def make_nodes(context):
             }],
         ))
 
-    # 3. Intel RealSense D435 (aligned depth only, pointcloud off demi hemat CPU Jetson)
+    # 3. Intel RealSense D435 (RGB 30Hz untuk KLT mulus + Depth 15Hz untuk memangkas 50% beban CPU rs2::align)
     if lc('camera').lower() == 'true':
         rs_launch = os.path.join(get_package_share_directory('realsense2_camera'), 'launch', 'rs_launch.py')
-        rs_profile = lc('profile')
+        color_prof = lc('color_profile')
+        depth_prof = lc('depth_profile')
         actions.append(GroupAction(
             scoped=True,
             forwarding=False,
@@ -107,12 +108,14 @@ def make_nodes(context):
                     launch_arguments={
                         'camera_namespace': 'camera',
                         'camera_name': 'camera',
-                        'depth_module.depth_profile': rs_profile,
-                        'rgb_camera.color_profile': rs_profile,
+                        'rgb_camera.color_profile': color_prof,
+                        'depth_module.depth_profile': depth_prof,
                         'align_depth.enable': 'true',
                         'pointcloud.enable': 'false',
                         'spatial_filter.enable': 'false',
                         'temporal_filter.enable': 'false',
+                        'enable_infra1': 'false',
+                        'enable_infra2': 'false',
                         'enable_gyro': 'false',
                         'enable_accel': 'false',
                         'publish_tf': 'true',
@@ -162,7 +165,12 @@ def make_nodes(context):
             executable='foxglove_bridge',
             name='foxglove_bridge',
             output='screen',
-            parameters=[{'port': 8765, 'address': '0.0.0.0', 'use_sim_time': False}],
+            parameters=[{
+                'port': 8765,
+                'address': '0.0.0.0',
+                'best_effort_qos_topic_whitelist': ['(/scan.*)|(/camera/.*)|(/unilidar/.*)'],
+                'use_sim_time': False,
+            }],
         ))
 
     return actions
@@ -175,7 +183,8 @@ def generate_launch_description():
         DeclareLaunchArgument('cam_z', default_value='0.90'),
         DeclareLaunchArgument('cam_pitch_deg', default_value='0.0'),
         DeclareLaunchArgument('cam_yaw_deg', default_value='0.0'),
-        DeclareLaunchArgument('profile', default_value='424x240x30'),
+        DeclareLaunchArgument('color_profile', default_value='424x240x30'),
+        DeclareLaunchArgument('depth_profile', default_value='424x240x15'),
         DeclareLaunchArgument('camera', default_value='true'),
         DeclareLaunchArgument('use_lidar', default_value='true'),
         DeclareLaunchArgument('lidar_port', default_value='/dev/rplidar'),
