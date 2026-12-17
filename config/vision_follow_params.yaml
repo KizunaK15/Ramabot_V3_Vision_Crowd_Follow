@@ -1,0 +1,60 @@
+# Parameter RAMABOT V3 Mode 3: Intel RealSense D435-Only Crowd Tracking & Human Following
+crowd_detector:
+  ros__parameters:
+    color_topic: /camera/camera/color/image_raw
+    depth_topic: /camera/camera/aligned_depth_to_color/image_raw
+    info_topic: /camera/camera/color/camera_info
+    base_frame: base_footprint
+    odom_frame: odom
+    # Optimasi Jetson Xavier NX (15W 6-Core): prioritas TensorRT FP16 -> ORT CUDA -> ORT CPU
+    input_size: 416
+    conf_threshold: 0.38
+    nms_threshold: 0.45
+    use_tensorrt: true
+    use_cuda: true
+    num_threads: 4
+    # Geometri & kalibrasi depth D435
+    min_distance: 0.35
+    max_distance: 4.20
+    min_height: 0.25
+    max_height: 1.85
+    depth_scale: 1.0
+    depth_offset: 0.0
+    # Multi-Object Crowd Tracking & Anti-ID-Switch Re-ID
+    lock_acquire_frames: 3
+    lock_timeout: 4.0
+    predict_timeout: 1.5
+    spatial_gate_base: 0.80
+    spatial_gate_max: 1.45
+    hist_min_similarity: 0.45
+    reid_min_similarity: 0.56
+    engage_max_dist: 2.80
+    engage_max_lat: 0.70
+    occlusion_iou: 0.15
+    # D435-Only 3-Zone Depth Obstacle Shield
+    obs_min_range: 0.28
+    obs_max_range: 3.00
+    obs_min_z: 0.22
+    obs_max_z: 1.50
+    obs_stride: 8
+
+safe_follower:
+  ros__parameters:
+    base_frame: base_footprint
+    standoff_distance: 1.15
+    emergency_stop_dist: 0.70
+    distance_deadband: 0.12
+    yaw_deadband: 0.08
+    kp_linear: 0.55
+    kp_angular: 1.25
+    max_linear_vel: 0.35
+    max_reverse_vel: 0.0
+    max_angular_vel: 0.80
+    max_linear_accel: 0.55
+    max_angular_accel: 1.35
+    obs_stop_dist: 0.55
+    obs_slow_dist: 1.05
+    obs_avoid_gain: 0.45
+    target_timeout: 0.80
+    rate: 20.0
+    enabled: true
