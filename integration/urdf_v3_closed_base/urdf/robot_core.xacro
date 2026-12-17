@@ -28,23 +28,15 @@
     <link name="base_footprint" />
 
     <!-- BASE_LINK (Identik dengan URDF cadangan: xyz="0 0 0.075" rpy="0 0 0") -->
-    <!-- Membawa 1 mesh COLLADA .dae terpadu (Z_UP, multi-material, 4D LiDAR & D435 menghadap +X depan) -->
     <joint name="base_footprint_joint" type="fixed">
         <parent link="base_footprint" />
         <child link="base_link" />
         <origin xyz="0 0 0.075" rpy="0 0 0" />
     </joint>
+    <link name="base_link" />
 
-    <link name="base_link">
-        <visual>
-            <origin xyz="0 0 -0.075" rpy="0 0 0" />
-            <geometry>
-                <mesh filename="package://rama_navigation/meshes/ramav3_wsl_body.dae" />
-            </geometry>
-        </visual>
-    </link>
-
-    <!-- CHASSIS LINK (Identik 100% dengan URDF cadangan sebagai induk TF sensor) -->
+    <!-- CHASSIS LINK (Origin xyz="-0.35 0 0.02" dari base_link = (-0.35, 0, 0.095) di base_footprint) -->
+    <!-- PENTING FOXGLOVE: <visual> diletakkan langsung pada chassis (xyz="0.35 0 -0.095") agar Foxglove (displayMode=auto) TIDAK merender kotak <collision> putih! -->
     <joint name="chassis_joint" type="fixed">
         <parent link="base_link" />
         <child link="chassis" />
@@ -52,6 +44,12 @@
     </joint>
 
     <link name="chassis">
+        <visual>
+            <origin xyz="0.35 0 -0.095" rpy="0 0 0" />
+            <geometry>
+                <mesh filename="package://rama_navigation/meshes/ramav3_wsl_body.dae" />
+            </geometry>
+        </visual>
         <collision>
             <origin xyz="0.35 0 0.6525" rpy="0 0 0" />
             <geometry>
@@ -63,7 +61,7 @@
         </xacro:inertial_box>
     </link>
 
-    <!-- LEFT WHEEL LINK (Joint & axis identik 100% dengan URDF cadangan & mapping_odom_bridge.py) -->
+    <!-- LEFT WHEEL LINK (Identik 100% dengan URDF cadangan & mapping_odom_bridge.py) -->
     <joint name="left_wheel_joint" type="continuous">
         <parent link="base_link" />
         <child link="left_wheel" />
@@ -88,7 +86,7 @@
         </xacro:inertial_cylinder>
     </link>
 
-    <!-- RIGHT WHEEL LINK (Joint & axis identik 100% dengan URDF cadangan & mapping_odom_bridge.py) -->
+    <!-- RIGHT WHEEL LINK (Identik 100% dengan URDF cadangan & mapping_odom_bridge.py) -->
     <joint name="right_wheel_joint" type="continuous">
         <parent link="base_link" />
         <child link="right_wheel" />
@@ -113,14 +111,16 @@
         </xacro:inertial_cylinder>
     </link>
 
-    <!-- CASTER LINKS (Identik 100% dengan URDF cadangan) -->
+    <!-- CASTER LINKS (TF identik; <collision> hanya aktif saat sim_mode:=true agar Foxglove tidak menggambar bola putih) -->
     <joint name="caster1_wheel_joint" type="fixed">
         <parent link="chassis" />
         <child link="caster1_wheel" />
         <origin xyz="0.05 0.2 ${caster_wheel_offset_z}" />
     </joint>
     <link name="caster1_wheel">
-        <collision><geometry><sphere radius="${caster_wheel_radius}" /></geometry></collision>
+        <xacro:if value="$(arg sim_mode)">
+            <collision><geometry><sphere radius="${caster_wheel_radius}" /></geometry></collision>
+        </xacro:if>
         <xacro:inertial_sphere mass="${caster_wheel_mass}" radius="${caster_wheel_radius}">
             <origin xyz="0 0 0" rpy="0 0 0" />
         </xacro:inertial_sphere>
@@ -132,7 +132,9 @@
         <origin xyz="0.05 -0.2 ${caster_wheel_offset_z}" />
     </joint>
     <link name="caster2_wheel">
-        <collision><geometry><sphere radius="${caster_wheel_radius}" /></geometry></collision>
+        <xacro:if value="$(arg sim_mode)">
+            <collision><geometry><sphere radius="${caster_wheel_radius}" /></geometry></collision>
+        </xacro:if>
         <xacro:inertial_sphere mass="${caster_wheel_mass}" radius="${caster_wheel_radius}">
             <origin xyz="0 0 0" rpy="0 0 0" />
         </xacro:inertial_sphere>
@@ -144,7 +146,9 @@
         <origin xyz="0.50 -0.2 ${caster_wheel_offset_z}" />
     </joint>
     <link name="caster3_wheel">
-        <collision><geometry><sphere radius="${caster_wheel_radius}" /></geometry></collision>
+        <xacro:if value="$(arg sim_mode)">
+            <collision><geometry><sphere radius="${caster_wheel_radius}" /></geometry></collision>
+        </xacro:if>
         <xacro:inertial_sphere mass="${caster_wheel_mass}" radius="${caster_wheel_radius}">
             <origin xyz="0 0 0" rpy="0 0 0" />
         </xacro:inertial_sphere>
@@ -156,7 +160,9 @@
         <origin xyz="0.50 0.2 ${caster_wheel_offset_z}" />
     </joint>
     <link name="caster4_wheel">
-        <collision><geometry><sphere radius="${caster_wheel_radius}" /></geometry></collision>
+        <xacro:if value="$(arg sim_mode)">
+            <collision><geometry><sphere radius="${caster_wheel_radius}" /></geometry></collision>
+        </xacro:if>
         <xacro:inertial_sphere mass="${caster_wheel_mass}" radius="${caster_wheel_radius}">
             <origin xyz="0 0 0" rpy="0 0 0" />
         </xacro:inertial_sphere>
