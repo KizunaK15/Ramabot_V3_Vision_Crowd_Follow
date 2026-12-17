@@ -170,6 +170,7 @@ def make_nodes(context):
             parameters=[{
                 'port': 8765,
                 'address': '0.0.0.0',
+                'send_buffer_limit': 30000000,
                 'best_effort_qos_topic_whitelist': ['(/scan.*)|(/camera/.*)|(/unilidar/.*)'],
                 'use_sim_time': False,
             }],

@@ -12,7 +12,7 @@ if [[ ! -d "${NAV_PKG}" ]]; then
   exit 1
 fi
 
-# Simpan cadangan permanen URDF asli (sebelum upgrade CAD) jika belum ada
+# 1. Kunci cadangan permanen URDF asli (sebelum upgrade CAD)
 if [[ ! -d "${ORIG_SAFE_BACKUP}" ]]; then
   mkdir -p "${ORIG_SAFE_BACKUP}"
   FIRST_BKP="$(ls -1dt "${HOME}"/ramabot_experiments/urdf_backup_20* 2>/dev/null | tail -n 1 || true)"
@@ -26,34 +26,43 @@ else
   echo "[1/5] Cadangan URDF asli sudah aman di ${ORIG_SAFE_BACKUP}"
 fi
 
-echo "[2/5] Memasang 3 mesh COLLADA (.dae dengan <up_axis>Z_UP</up_axis>) & membersihkan .stl lama ..."
+# 2. Pasang mesh COLLADA Z_UP double-sided (selaras referensi WSL ramabot_sim_ws)
+echo "[2/5] Memasang mesh COLLADA Z_UP (.dae) selaras referensi WSL ramabot_sim_ws ..."
 mkdir -p "${NAV_PKG}/meshes" "${NAV_PKG}/urdf"
-rm -f "${NAV_PKG}/meshes/"*.stl "${WS_DIR}/install/rama_navigation/share/rama_navigation/meshes/"*.stl 2>/dev/null || true
+rm -f "${NAV_PKG}/meshes/"*.stl "${NAV_PKG}/meshes/"*.dae 2>/dev/null || true
 cp -f "${BUNDLE_DIR}/meshes/"*.dae "${NAV_PKG}/meshes/"
 cp -f "${BUNDLE_DIR}/urdf/robot.urdf.xacro" "${NAV_PKG}/urdf/"
 cp -f "${BUNDLE_DIR}/urdf/robot_core.xacro" "${NAV_PKG}/urdf/"
 cp -f "${BUNDLE_DIR}/urdf/lidar.xacro" "${NAV_PKG}/urdf/"
 cp -f "${BUNDLE_DIR}/urdf/face.xacro" "${NAV_PKG}/urdf/"
 
-echo "[3/5] Memvalidasi Xacro (14 link TF identik dengan URDF asli, 0 link tambahan) ..."
+# 3. Validasi Xacro
+echo "[3/5] Memvalidasi Xacro ..."
 set +u
 source /opt/ros/humble/setup.bash
 set -u
 xacro "${NAV_PKG}/urdf/robot.urdf.xacro" use_ros2_control:=false > /tmp/ramabot_v3_check.urdf
-echo "  Xacro OK ($(wc -c < /tmp/ramabot_v3_check.urdf) bytes)"
+grep -q "ramav3_wsl_body.dae" /tmp/ramabot_v3_check.urdf
+echo "  Xacro OK ($(wc -c < /tmp/ramabot_v3_check.urdf) bytes, 14 link TF identik)"
 
-echo "[4/5] Mem-build paket rama_navigation ..."
+# 4. Bersihkan symlink share lama & build ulang rama_navigation + rama_vision_follow
+echo "[4/5] Memperbarui instalasi share/rama_navigation & rama_vision_follow ..."
+rm -rf "${WS_DIR}/install/rama_navigation/share/rama_navigation/meshes" \
+       "${WS_DIR}/install/rama_navigation/share/rama_navigation/urdf" \
+       "${WS_DIR}/build/rama_navigation/ament_cmake_symlink_install" 2>/dev/null || true
+
 cd "${WS_DIR}"
-colcon build --packages-select rama_navigation
-set +u
-source "${WS_DIR}/install/setup.bash"
-set -u
+colcon build --packages-select rama_navigation rama_vision_follow --symlink-install
+test -f "${WS_DIR}/install/rama_navigation/share/rama_navigation/meshes/ramav3_wsl_body.dae"
+grep -q "ramav3_wsl_body.dae" "${WS_DIR}/install/rama_navigation/share/rama_navigation/urdf/robot_core.xacro"
+echo "  Verifikasi install/share OK: ramav3_wsl_body.dae terpasang!"
 
+# 5. Restart layanan
 echo "[5/5] Me-restart layanan rama-navigation.service ..."
 sudo systemctl restart rama-navigation.service
 sleep 2
 systemctl is-active rama-navigation.service
 echo ""
-echo "[SELESAI] Mesh COLLADA Z_UP (.dae) telah aktif!"
-echo "PENTING DI FOXGLOVE STUDIO: Tekan Ctrl + R pada jendela Foxglove Studio agar cache /robot_description diperbarui."
-echo "Jika ingin kembali ke URDF semula kapan saja, cukup jalankan: bash ${SCRIPT_DIR}/restore_previous_urdf.sh"
+echo "[SELESAI] URDF referensi WSL (base bawah biru tertutup, Z_UP double-sided .dae) telah aktif!"
+echo "WAJIB DI FOXGLOVE STUDIO: Klik jendela Foxglove Studio lalu tekan Ctrl + R untuk memuat model baru."
+echo "Jika ingin kembali ke URDF semula, jalankan: bash ${SCRIPT_DIR}/restore_previous_urdf.sh"

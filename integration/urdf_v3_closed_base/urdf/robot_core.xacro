@@ -39,7 +39,7 @@
         <visual>
             <origin xyz="0 0 -0.075" rpy="0 0 0" />
             <geometry>
-                <mesh filename="package://rama_navigation/meshes/ramabot_v3_body.dae" />
+                <mesh filename="package://rama_navigation/meshes/ramav3_wsl_body.dae" />
             </geometry>
         </visual>
     </link>
@@ -75,7 +75,7 @@
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0" />
             <geometry>
-                <mesh filename="package://rama_navigation/meshes/wheel_left.dae" />
+                <mesh filename="package://rama_navigation/meshes/ramav3_wsl_wheel_l.dae" />
             </geometry>
         </visual>
         <collision>
@@ -100,7 +100,7 @@
         <visual>
             <origin xyz="0 0 0" rpy="0 0 0" />
             <geometry>
-                <mesh filename="package://rama_navigation/meshes/wheel_right.dae" />
+                <mesh filename="package://rama_navigation/meshes/ramav3_wsl_wheel_r.dae" />
             </geometry>
         </visual>
         <collision>

@@ -16,13 +16,16 @@ else
   echo "  Dipulihkan dari ${FALLBACK_ORIG}"
 fi
 rm -f "${NAV_PKG}/meshes/"*.dae "${NAV_PKG}/meshes/"*.stl 2>/dev/null || true
+rm -rf "${WS_DIR}/install/rama_navigation/share/rama_navigation/meshes" \
+       "${WS_DIR}/install/rama_navigation/share/rama_navigation/urdf" \
+       "${WS_DIR}/build/rama_navigation/ament_cmake_symlink_install" 2>/dev/null || true
 
 echo "[2/3] Mem-build ulang rama_navigation ..."
 set +u
 source /opt/ros/humble/setup.bash
 set -u
 cd "${WS_DIR}"
-colcon build --packages-select rama_navigation
+colcon build --packages-select rama_navigation --symlink-install
 
 echo "[3/3] Me-restart layanan rama-navigation.service ..."
 sudo systemctl restart rama-navigation.service
