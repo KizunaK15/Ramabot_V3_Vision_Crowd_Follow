@@ -58,7 +58,7 @@ class CrowdDetectorNode(Node):
             engine_path=engine_path,
             input_size=int(p('input_size', 320).value),
             input_height=int(p('input_height', 192).value),
-            conf_thresh=float(p('conf_threshold', 0.38).value),
+            conf_thresh=float(p('conf_threshold', 0.30).value),
             nms_thresh=float(p('nms_threshold', 0.45).value),
             use_tensorrt=bool(p('use_tensorrt', True).value),
             use_cuda=bool(p('use_cuda', True).value),
@@ -233,12 +233,14 @@ class CrowdDetectorNode(Node):
 
     def lookup(self, target: str, source: str, stamp):
         try:
-            return tf_to_matrix(self.tf_buffer.lookup_transform(target, source, stamp, timeout=Duration(seconds=0.015)))
+            if self.tf_buffer.can_transform(target, source, stamp, timeout=Duration(seconds=0.002)):
+                return tf_to_matrix(self.tf_buffer.lookup_transform(target, source, stamp))
         except Exception:
-            try:
-                return tf_to_matrix(self.tf_buffer.lookup_transform(target, source, Time()))
-            except Exception:
-                return None
+            pass
+        try:
+            return tf_to_matrix(self.tf_buffer.lookup_transform(target, source, Time()))
+        except Exception:
+            return None
 
     def project_candidate(self, frame, depth_m, box, T_odom_base, with_hist: bool = True):
         x, y, w, h = box
@@ -354,7 +356,7 @@ class CrowdDetectorNode(Node):
                     ltr = res['locked_track']
                     if res['state'] == 'LOCKED' and ltr is not None and ltr.misses == 0 and not ltr.occluded:
                         self.klt.init_or_refresh(gray, depth_m, ltr.box, ltr.rx)
-                    elif res['state'] != 'LOCKED':
+                    elif res['state'] not in ('LOCKED', 'PREDICT'):
                         self.klt.clear()
                 else:
                     klt_cand = None
@@ -368,7 +370,7 @@ class CrowdDetectorNode(Node):
             tid = res['target_id']
             locked_tr = res['locked_track']
 
-            target_box = locked_tr.box if (locked_tr is not None and locked_tr.misses == 0) else None
+            target_box = locked_tr.box if (locked_tr is not None and locked_tr.misses <= 3) else None
             clr_l, clr_c, clr_r = self.shield.evaluate(
                 depth_m, self.K, self.T_base_cam, target_box=target_box, color_shape=frame.shape
             )

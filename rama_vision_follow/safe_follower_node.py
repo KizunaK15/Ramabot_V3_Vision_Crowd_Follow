@@ -40,16 +40,17 @@ class SafeFollowerNode(Node):
         self.d_ref = float(p('standoff_distance', 1.10).value)
         self.d_stop = float(p('emergency_stop_dist', 0.70).value)
         self.db_d = float(p('distance_deadband', 0.08).value)
-        self.db_yaw = float(p('yaw_deadband', 0.055).value)
-        self.ema_alpha = float(p('filter_alpha', 0.70).value)
+        self.db_yaw = float(p('yaw_deadband', 0.07).value)
+        self.ema_alpha = float(p('filter_alpha', 0.65).value)
 
         self.kv = float(p('kp_linear', 0.78).value)
-        self.kff = float(p('k_feedforward', 0.68).value)
-        self.kw = float(p('kp_angular', 2.25).value)
+        self.kff = float(p('k_feedforward', 0.65).value)
+        self.kw = float(p('kp_angular', 1.45).value)
+        self.kdw = float(p('kd_angular', 0.18).value)
         self.v_max = float(p('max_linear_vel', 0.55).value)
         self.v_rev = float(p('max_reverse_vel', 0.0).value)
-        self.w_max = float(p('max_angular_vel', 1.65).value)
-        self.min_inplace_w = float(p('min_inplace_angular_vel', 0.96).value)
+        self.w_max = float(p('max_angular_vel', 1.35).value)
+        self.min_inplace_w = float(p('min_inplace_angular_vel', 0.18).value)
 
         self.a_v_up = float(p('max_linear_accel', 1.15).value)
         self.a_v_dn = float(p('max_linear_decel', 1.90).value)
@@ -97,6 +98,7 @@ class SafeFollowerNode(Node):
         self.v_rad_filt = 0.0
         self._d_ema = None
         self._y_ema = None
+        self._prev_yaw = None
 
         self.latest_scan = None
         self.last_scan_rx = None
@@ -165,15 +167,11 @@ class SafeFollowerNode(Node):
         return (x, y), (vx_b, vy_b)
 
     def _compensate_angular_deadzone(self, tv: float, tw: float, yaw_err_abs: float) -> float:
-        """Kompensasi deadzone MOTOR_MIN_PWM=38 M5Stack saat rotasi di tempat (tv ~ 0)."""
-        if abs(tv) >= 0.04 or abs(tw) < 1e-3:
+        """Pastikan perintah putar di tempat melewati ambang 0.02 rad/s M5Stack tanpa memicu osilasi bang-bang."""
+        if abs(tv) >= 0.04 or abs(tw) < 1e-3 or yaw_err_abs <= self.db_yaw:
             return tw
         sgn = 1.0 if tw > 0.0 else -1.0
-        if yaw_err_abs > 0.13:
-            return sgn * max(abs(tw), self.min_inplace_w)
-        if yaw_err_abs > self.db_yaw:
-            return sgn * max(abs(tw), 0.84 * self.min_inplace_w)
-        return 0.0
+        return sgn * max(abs(tw), self.min_inplace_w)
 
     def _publish_lidar_clearance(self, sec: dict):
         msg = Vector3()
@@ -185,6 +183,7 @@ class SafeFollowerNode(Node):
     def _reset_filters(self):
         self._d_ema = None
         self._y_ema = None
+        self._prev_yaw = None
         self.v_rad_filt = 0.0
 
     def send(self, tv: float, tw: float, reason: str):
@@ -266,11 +265,19 @@ class SafeFollowerNode(Node):
 
         dist = self._d_ema
         yaw = self._y_ema
+        dyaw_dt = 0.0
+        if self._prev_yaw is not None:
+            diff_y = math.atan2(math.sin(yaw - self._prev_yaw), math.cos(yaw - self._prev_yaw))
+            dyaw_dt = max(-4.0, min(4.0, diff_y / self.dt))
+        self._prev_yaw = yaw
 
         v_rad = (xy[0] * v_base[0] + xy[1] * v_base[1]) / max(raw_d, 0.30)
         self.v_rad_filt = 0.55 * self.v_rad_filt + 0.45 * max(-0.25, min(0.65, v_rad))
 
-        tw = 0.0 if abs(yaw) <= self.db_yaw else max(-self.w_max, min(self.w_max, self.kw * yaw))
+        if abs(yaw) <= self.db_yaw:
+            tw = 0.0
+        else:
+            tw = max(-self.w_max, min(self.w_max, self.kw * yaw + self.kdw * dyaw_dt))
         if dist < self.d_stop:
             tw = self._compensate_angular_deadzone(0.0, tw, abs(yaw))
             return self.send(0.0, tw, 'ESTOP')

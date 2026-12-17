@@ -45,15 +45,15 @@ class DepthObstacleShield:
 
         valid = np.isfinite(zz) & (zz >= self.min_range) & (zz <= self.max_range)
 
-        # Masking bounding box target terkunci (plus margin 10% agar tepi tubuh tak bocor)
+        # Masking bounding box target terkunci (margin 22% agar lengan/bahu target tak bocor)
         if target_box is not None and color_shape is not None:
             fh, fw = color_shape[:2]
             sx, sy = dw / float(fw), dh / float(fh)
             x, y, w, h = target_box
-            u1 = (x - 0.10 * w) * sx
-            u2 = (x + 1.10 * w) * sx
-            v1 = (y - 0.05 * h) * sy
-            v2 = (y + 1.05 * h) * sy
+            u1 = (x - 0.22 * w) * sx
+            u2 = (x + 1.22 * w) * sx
+            v1 = (y - 0.08 * h) * sy
+            v2 = (y + 1.08 * h) * sy
             in_target = (uu >= u1) & (uu <= u2) & (vv >= v1) & (vv <= v2)
             valid &= ~in_target
 
@@ -79,7 +79,7 @@ class DepthObstacleShield:
             return (float('inf'), float('inf'), float('inf'))
 
         obs = pts_base[obs_mask]
-        x_clear = obs[:, 0] - 0.285  # jarak bebas dari bumper depan
+        x_clear = obs[:, 0]  # jarak longitudinal dari pusat base_footprint (konsisten dengan 2D LiDAR)
         y_pos = obs[:, 1]
 
         def _zone_p10(mask):

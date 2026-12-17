@@ -100,7 +100,8 @@ class PersonTrack:
     def predict(self, now: float):
         dt = max(0.005, min(0.5, now - self.last_predict))
         self.last_predict = now
-        damp = 0.97 if dt < 0.06 else 0.92
+        # Redam kecepatan lebih cepat saat track sedang miss agar tidak terlempar menyamping saat robot berputar
+        damp = 0.78 if self.misses > 0 else (0.96 if dt < 0.06 else 0.90)
         F = np.array([
             [1.0, 0.0, dt,   0.0],
             [0.0, 1.0, 0.0,  dt],
@@ -363,14 +364,14 @@ class CrowdTracker:
                 self.reid_lost_since = None
 
         elif self.lock_state in ('LOCKED', 'PREDICT', 'LOST'):
-            if locked_track is not None and locked_track.misses == 0:
+            if locked_track is not None and locked_track.misses <= 2 and (now - locked_track.last_seen) <= 0.16:
                 self.lock_state = 'LOCKED'
                 px, py = locked_track.pos_odom
                 vx, vy = locked_track.vel_odom
                 self.reid_last_xy = (px, py)
-                self.reid_look_xy = (px + 0.35 * vx, py + 0.35 * vy)
+                self.reid_look_xy = (px + 0.25 * vx, py + 0.25 * vy)
                 self.reid_lost_since = None
-                if not locked_track.occluded:
+                if locked_track.misses == 0 and not locked_track.occluded:
                     self.reid_gallery_hist = blend_multipart_hist(self.reid_gallery_hist, locked_track.hist, alpha=0.12)
             else:
                 if self.reid_lost_since is None:

@@ -10,7 +10,7 @@ crowd_detector:
     model_name: yolov8n_192x320.onnx
     input_size: 320
     input_height: 192
-    conf_threshold: 0.38
+    conf_threshold: 0.30
     nms_threshold: 0.45
     use_tensorrt: true
     use_cuda: true
@@ -56,15 +56,16 @@ safe_follower:
     standoff_distance: 1.10
     emergency_stop_dist: 0.70
     distance_deadband: 0.08
-    yaw_deadband: 0.055
-    filter_alpha: 0.70
+    yaw_deadband: 0.07
+    filter_alpha: 0.65
     kp_linear: 0.78
-    k_feedforward: 0.68
-    kp_angular: 2.25
+    k_feedforward: 0.65
+    kp_angular: 1.45
+    kd_angular: 0.18
     max_linear_vel: 0.55
     max_reverse_vel: 0.0
-    max_angular_vel: 1.65
-    min_inplace_angular_vel: 0.96
+    max_angular_vel: 1.35
+    min_inplace_angular_vel: 0.18
     max_linear_accel: 1.15
     max_linear_decel: 1.90
     max_angular_accel: 3.40
@@ -76,7 +77,7 @@ safe_follower:
     body_half_y: 0.265
     corridor_half_width: 0.31
     obs_stop_dist: 0.58
-    obs_slow_dist: 1.15
+    obs_slow_dist: 1.02
     side_pinch_dist: 0.32
     target_mask_long: 0.62
     target_mask_lat: 0.42

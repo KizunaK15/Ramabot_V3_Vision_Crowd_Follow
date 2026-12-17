@@ -109,8 +109,6 @@ def make_nodes(context):
                         'camera_name': 'camera',
                         'depth_module.depth_profile': rs_profile,
                         'rgb_camera.color_profile': rs_profile,
-                        'depth_module.profile': rs_profile,
-                        'rgb_camera.profile': rs_profile,
                         'align_depth.enable': 'true',
                         'pointcloud.enable': 'false',
                         'spatial_filter.enable': 'true',
