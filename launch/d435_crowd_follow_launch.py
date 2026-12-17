@@ -26,6 +26,8 @@ from launch_ros.actions import Node
 def make_nodes(context):
     lc = lambda name: LaunchConfiguration(name).perform(context)  # noqa: E731
     params = os.path.join(get_package_share_directory('rama_vision_follow'), 'config', 'vision_follow_params.yaml')
+    runtime_override = os.path.expanduser('~/ramabot_waypoints/vision_runtime_override.yaml')
+    param_list = [params, runtime_override] if os.path.exists(runtime_override) else [params]
     use_lidar = (lc('use_lidar').lower() == 'true')
     actions = []
 
@@ -147,7 +149,7 @@ def make_nodes(context):
         executable='crowd_detector',
         name='crowd_detector',
         output='screen',
-        parameters=[params],
+        parameters=param_list,
         condition=IfCondition(LaunchConfiguration('detector')),
     ))
     actions.append(Node(
@@ -155,7 +157,7 @@ def make_nodes(context):
         executable='safe_follower',
         name='safe_follower',
         output='screen',
-        parameters=[params, {'use_lidar_avoidance': use_lidar}],
+        parameters=param_list + [{'use_lidar_avoidance': use_lidar}],
         condition=IfCondition(LaunchConfiguration('follower')),
     ))
 

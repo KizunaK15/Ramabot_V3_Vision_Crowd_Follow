@@ -157,10 +157,7 @@ class LidarObstacleAvoidance:
                 tw_safe = 0.0
             return tv_cam, tw_safe, None, sec
 
-        lookahead = min(max(dist_target - 0.36, 0.52), 1.85)
-        if lookahead <= self.obs_stop_dist:
-            self._prev_delta *= 0.5
-            return tv_cam, tw_cam, None, sec
+        lookahead = min(max(dist_target - 0.34, self.obs_stop_dist + 0.08), 1.95)
         bx = pts[:, 0] if pts.shape[0] > 0 else np.empty(0, dtype=np.float32)
         by = pts[:, 1] if pts.shape[0] > 0 else np.empty(0, dtype=np.float32)
 

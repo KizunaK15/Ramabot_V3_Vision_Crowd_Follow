@@ -17,6 +17,7 @@ import tf2_ros
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseStamped, Vector3
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
@@ -65,7 +66,7 @@ class CrowdDetectorNode(Node):
             num_threads=int(p('num_threads', 2).value),
         )
 
-        self.min_dist = float(p('min_distance', 0.35).value)
+        self.min_dist = float(p('min_distance', 0.45).value)
         self.max_dist = float(p('max_distance', 4.20).value)
         self.min_height = float(p('min_height', 0.25).value)
         self.max_height = float(p('max_height', 1.85).value)
@@ -163,6 +164,7 @@ class CrowdDetectorNode(Node):
         self.create_service(Trigger, '/human_detection/release_target', self.release_cb)
         self.create_service(Trigger, '/human_detection/lock_target', self.lock_target_cb)
         self.create_service(SetBool, '/human_detection/set_auto_lock', self.auto_lock_cb)
+        self.add_on_set_parameters_callback(self._on_params_changed)
 
         self._cnn_thread = threading.Thread(target=self._cnn_worker_loop, daemon=True)
         self._track_thread = threading.Thread(target=self._track_worker_loop, daemon=True)
@@ -213,6 +215,24 @@ class CrowdDetectorNode(Node):
         res.success = True
         res.message = f'Auto-lock={"AKTIF" if req.data else "NONAKTIF"}'
         return res
+
+    def _on_params_changed(self, params):
+        with self._state_lock:
+            for prm in params:
+                n, v = prm.name, prm.value
+                if n == 'idle_release_timeout':
+                    self.tracker.idle_release_timeout = max(0.0, float(v))
+                elif n == 'handover_idle_timeout':
+                    self.tracker.handover_idle_timeout = max(0.0, float(v))
+                elif n == 'blocked_release_timeout':
+                    self.tracker.blocked_release_timeout = max(0.0, float(v))
+                elif n == 'lock_timeout':
+                    self.tracker.lock_timeout = max(0.5, float(v))
+                elif n == 'engage_max_dist':
+                    self.tracker.engage_max_dist = max(0.8, float(v))
+                elif n == 'min_distance':
+                    self.min_dist = max(0.30, float(v))
+        return SetParametersResult(successful=True)
 
     def info_cb(self, msg: CameraInfo):
         if self.K is None:

@@ -43,3 +43,13 @@ ros2 service call /human_detection/lock_target std_srvs/srv/Trigger "{}"
 ros2 service call /follower/set_enabled std_srvs/srv/SetBool "{data: false}"
 ros2 service call /follower/set_enabled std_srvs/srv/SetBool "{data: true}"
 ```
+
+## Integrasi Terpadu 3-Mode ke Layanan Utama RAMABOT V3 (`HTTPS :8080` & `rama-navigation.service`)
+
+Setelah uji *standalone* selesai, jalankan skrip integrasi satu perintah berikut di Jetson Xavier NX untuk menggabungkan **Mode 1 (`4D LiDAR Unitree L1`)**, **Mode 2 (`2D LiDAR RPLIDAR A2M8`)**, dan **Mode 3 (`Vision D435 Crowd Follow + 2D LiDAR Avoidance`)** ke dalam satu Web Dashboard HTTPS `:8080` (lengkap dengan *live stream* HUD kamera D435 dan panel kalibrasi jarak aman *real-time*):
+
+```bash
+cd ~/rama_nav_ws/src/rama_vision_follow
+git fetch origin && git reset --hard origin/main
+bash scripts/integrate_with_rama_service.sh
+```

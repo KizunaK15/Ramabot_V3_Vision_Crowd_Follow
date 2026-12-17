@@ -15,6 +15,7 @@ import math
 import rclpy
 import tf2_ros
 from geometry_msgs.msg import PoseStamped, Twist, Vector3
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
@@ -37,41 +38,41 @@ class SafeFollowerNode(Node):
         self.fuse_depth_overhang = bool(p('fuse_depth_overhang', True).value)
         self.scan_timeout = float(p('scan_timeout', 0.65).value)
 
-        self.d_ref = float(p('standoff_distance', 1.10).value)
-        self.d_stop = float(p('emergency_stop_dist', 0.70).value)
-        self.db_d = float(p('distance_deadband', 0.08).value)
+        self.d_ref = float(p('standoff_distance', 1.35).value)
+        self.d_stop = float(p('emergency_stop_dist', 0.95).value)
+        self.db_d = float(p('distance_deadband', 0.09).value)
         self.db_yaw = float(p('yaw_deadband', 0.07).value)
         self.ema_alpha = float(p('filter_alpha', 0.65).value)
 
-        self.kv = float(p('kp_linear', 0.78).value)
-        self.kff = float(p('k_feedforward', 0.65).value)
+        self.kv = float(p('kp_linear', 0.75).value)
+        self.kff = float(p('k_feedforward', 0.62).value)
         self.kw = float(p('kp_angular', 1.45).value)
         self.kdw = float(p('kd_angular', 0.18).value)
-        self.v_max = float(p('max_linear_vel', 0.55).value)
+        self.v_max = float(p('max_linear_vel', 0.48).value)
         self.v_rev = float(p('max_reverse_vel', 0.0).value)
-        self.w_max = float(p('max_angular_vel', 1.35).value)
+        self.w_max = float(p('max_angular_vel', 1.30).value)
         self.min_inplace_w = float(p('min_inplace_angular_vel', 0.18).value)
 
-        self.a_v_up = float(p('max_linear_accel', 1.15).value)
-        self.a_v_dn = float(p('max_linear_decel', 1.90).value)
-        self.a_w_up = float(p('max_angular_accel', 3.40).value)
+        self.a_v_up = float(p('max_linear_accel', 1.05).value)
+        self.a_v_dn = float(p('max_linear_decel', 1.95).value)
+        self.a_w_up = float(p('max_angular_accel', 3.20).value)
         self.a_w_dn = float(p('max_angular_decel', 4.50).value)
 
-        self.obs_stop_dist = float(p('obs_stop_dist', 0.58).value)
-        self.obs_slow_dist = float(p('obs_slow_dist', 1.15).value)
+        self.obs_stop_dist = float(p('obs_stop_dist', 0.78).value)
+        self.obs_slow_dist = float(p('obs_slow_dist', 1.40).value)
         self.obs_avoid_gain = float(p('obs_avoid_gain', 0.55).value)
 
         self.lidar_avoid = LidarObstacleAvoidance(
-            min_range=float(p('lidar_min_range', 0.14).value),
-            max_range=float(p('lidar_max_range', 3.20).value),
-            body_half_x=float(p('body_half_x', 0.305).value),
-            body_half_y=float(p('body_half_y', 0.265).value),
-            corridor_half_width=float(p('corridor_half_width', 0.31).value),
+            min_range=float(p('lidar_min_range', 0.16).value),
+            max_range=float(p('lidar_max_range', 3.40).value),
+            body_half_x=float(p('body_half_x', 0.310).value),
+            body_half_y=float(p('body_half_y', 0.270).value),
+            corridor_half_width=float(p('corridor_half_width', 0.35).value),
             obs_stop_dist=self.obs_stop_dist,
             obs_slow_dist=self.obs_slow_dist,
-            side_pinch_dist=float(p('side_pinch_dist', 0.32).value),
-            mask_radius_long=float(p('target_mask_long', 0.62).value),
-            mask_radius_lat=float(p('target_mask_lat', 0.42).value),
+            side_pinch_dist=float(p('side_pinch_dist', 0.37).value),
+            mask_radius_long=float(p('target_mask_long', 0.55).value),
+            mask_radius_lat=float(p('target_mask_lat', 0.40).value),
             max_fov_deflection=float(p('max_fov_deflection', 0.50).value),
         )
 
@@ -109,11 +110,35 @@ class SafeFollowerNode(Node):
         self.w = 0.0
         self.dt = 1.0 / self.rate
 
+        self.add_on_set_parameters_callback(self._on_params_changed)
         self.create_timer(self.dt, self.loop)
         self.get_logger().info(
             f'SafeFollowerNode High-Response aktif @ {self.rate:.0f} Hz | '
-            f'2D LiDAR Avoidance={self.use_lidar_avoidance} | standoff={self.d_ref} m'
+            f'standoff={self.d_ref}m (estop={self.d_stop}m) | lidar_stop={self.obs_stop_dist}m (slow={self.obs_slow_dist}m)'
         )
+
+    def _on_params_changed(self, params):
+        for prm in params:
+            n, v = prm.name, prm.value
+            if n == 'standoff_distance':
+                self.d_ref = max(0.75, float(v))
+            elif n == 'emergency_stop_dist':
+                self.d_stop = max(0.50, float(v))
+            elif n == 'obs_stop_dist':
+                self.obs_stop_dist = max(0.42, float(v))
+                self.lidar_avoid.obs_stop_dist = self.obs_stop_dist
+            elif n == 'obs_slow_dist':
+                self.obs_slow_dist = max(self.obs_stop_dist + 0.15, float(v))
+                self.lidar_avoid.obs_slow_dist = self.obs_slow_dist
+            elif n == 'corridor_half_width':
+                self.lidar_avoid.corridor_half_width = max(0.27, float(v))
+            elif n == 'side_pinch_dist':
+                self.lidar_avoid.side_pinch_dist = max(0.28, float(v))
+            elif n == 'max_linear_vel':
+                self.v_max = max(0.10, min(0.68, float(v)))
+            elif n == 'enabled':
+                self.enabled = bool(v)
+        return SetParametersResult(successful=True)
 
     def set_enabled_cb(self, req: SetBool.Request, res: SetBool.Response):
         self.enabled = bool(req.data)
