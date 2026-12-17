@@ -97,6 +97,8 @@ class CrowdDetectorNode(Node):
         self._raw_color_msg = None
         self._raw_depth_msg = None
         self._reset_requested = False
+        self._follower_state = 'IDLE'
+        self._lidar_clr = None
 
         self.K = None
         self.T_base_cam = None
@@ -112,6 +114,8 @@ class CrowdDetectorNode(Node):
         self.create_subscription(Image, self.color_topic, self.color_cb, qos)
         self.create_subscription(Image, self.depth_topic, self.depth_cb, qos)
         self.create_subscription(CameraInfo, self.info_topic, self.info_cb, qos)
+        self.create_subscription(String, '/follower/state', self._fstate_cb, 10)
+        self.create_subscription(Vector3, '/follower/lidar_clearance', self._lclr_cb, 10)
 
         self.pub_pose = self.create_publisher(PoseStamped, '/human_detection/target_pose', 10)
         self.pub_status = self.create_publisher(String, '/human_detection/lock_status', 10)
@@ -144,6 +148,12 @@ class CrowdDetectorNode(Node):
     def info_cb(self, msg: CameraInfo):
         if self.K is None:
             self.K = (msg.k[0], msg.k[4], msg.k[2], msg.k[5])
+
+    def _fstate_cb(self, msg: String):
+        self._follower_state = msg.data
+
+    def _lclr_cb(self, msg: Vector3):
+        self._lidar_clr = (float(msg.x), float(msg.y), float(msg.z))
 
     def depth_cb(self, msg: Image):
         with self._lock:
@@ -285,6 +295,7 @@ class CrowdDetectorNode(Node):
             stats = {
                 't': round(time.time(), 3),
                 'state': state,
+                'motion': self._follower_state,
                 'target_id': tid,
                 'crowd': res['crowd_count'],
                 'infer_ms': round(infer_ms, 1),
@@ -294,6 +305,10 @@ class CrowdDetectorNode(Node):
                 'clr_c': round(clr_msg.y, 2),
                 'clr_r': round(clr_msg.z, 2),
             }
+            if self._lidar_clr is not None:
+                stats['lidar_l'] = round(self._lidar_clr[0], 2)
+                stats['lidar_c'] = round(self._lidar_clr[1], 2)
+                stats['lidar_r'] = round(self._lidar_clr[2], 2)
             if locked_tr is not None:
                 stats['dist'] = round(locked_tr.rx, 3)
                 stats['lat'] = round(locked_tr.ry, 3)
@@ -352,13 +367,18 @@ class CrowdDetectorNode(Node):
         cv2.rectangle(frame, (0, 0), (frame.shape[1], 36), (15, 20, 28), -1)
         cv2.putText(
             frame,
-            f'{state} ID:{target_id} | {short_be} {infer_ms:.0f}ms ({self.fps:.1f}fps)',
-            (6, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA
+            f'{state} ID:{target_id} [{self._follower_state}] | {short_be} {infer_ms:.0f}ms ({self.fps:.1f}fps)',
+            (6, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.39, (255, 255, 255), 1, cv2.LINE_AA
         )
+        if self._lidar_clr is not None:
+            l_txt = f'2D LIDAR [m] L:{self._lidar_clr[0]:.2f} C:{self._lidar_clr[1]:.2f} R:{self._lidar_clr[2]:.2f}'
+            l_col = (0, 165, 255) if 'LIDAR_' in self._follower_state else (120, 255, 180)
+        else:
+            l_txt = f'D435 CLR [m] L:{clr.x:.2f} C:{clr.y:.2f} R:{clr.z:.2f}'
+            l_col = (120, 230, 255)
         cv2.putText(
-            frame,
-            f'CLEARANCE [m]  L:{clr.x:.2f}  C:{clr.y:.2f}  R:{clr.z:.2f}',
-            (6, 31), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (120, 230, 255), 1, cv2.LINE_AA
+            frame, l_txt,
+            (6, 31), cv2.FONT_HERSHEY_SIMPLEX, 0.40, l_col, 1, cv2.LINE_AA
         )
         ok, enc = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
         if ok:

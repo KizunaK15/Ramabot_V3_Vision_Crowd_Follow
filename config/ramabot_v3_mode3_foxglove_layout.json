@@ -60,6 +60,15 @@
         "axisScale": 0.4
       },
       "topics": {
+        "/scan": {
+          "visible": true,
+          "pointSize": 4,
+          "colorMode": "flat",
+          "flatColor": "#ff4d4f"
+        },
+        "/robot_description": {
+          "visible": true
+        },
         "/human_detection/marker": {
           "visible": true
         },
@@ -126,10 +135,17 @@
         },
         {
           "timestampMethod": "receiveTime",
-          "value": "/human_detection/obstacle_clearance.y",
+          "value": "/follower/lidar_clearance.y",
           "enabled": true,
           "color": "#f97316",
-          "label": "Center Clearance (m)"
+          "label": "2D LiDAR Center Clearance (m)"
+        },
+        {
+          "timestampMethod": "receiveTime",
+          "value": "/human_detection/obstacle_clearance.y",
+          "enabled": true,
+          "color": "#a855f7",
+          "label": "D435 3D Overhang Clearance (m)"
         }
       ],
       "showXAxisLabels": true,

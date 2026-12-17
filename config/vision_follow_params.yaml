@@ -1,4 +1,4 @@
-# Parameter RAMABOT V3 Mode 3: Intel RealSense D435-Only Crowd Tracking & Human Following
+# Parameter RAMABOT V3 Mode 3: Gerak Penuh Kamera D435 (Crowd Tracking) + Obstacle Avoidance 2D LiDAR
 crowd_detector:
   ros__parameters:
     color_topic: /camera/camera/color/image_raw
@@ -32,7 +32,7 @@ crowd_detector:
     engage_max_dist: 2.80
     engage_max_lat: 0.70
     occlusion_iou: 0.15
-    # D435-Only 3-Zone Depth Obstacle Shield
+    # D435 3-Zone Overhang Depth Shield (fusi pelengkap di atas bidang 2D LiDAR)
     obs_min_range: 0.28
     obs_max_range: 3.00
     obs_min_z: 0.22
@@ -42,6 +42,11 @@ crowd_detector:
 safe_follower:
   ros__parameters:
     base_frame: base_footprint
+    scan_topic: /scan
+    use_lidar_avoidance: true
+    fuse_depth_overhang: true
+    scan_timeout: 0.65
+    # Parameter pengejaran target 100% dari pembacaan kamera D435
     standoff_distance: 1.15
     emergency_stop_dist: 0.70
     distance_deadband: 0.12
@@ -53,9 +58,19 @@ safe_follower:
     max_angular_vel: 0.80
     max_linear_accel: 0.55
     max_angular_accel: 1.35
-    obs_stop_dist: 0.55
-    obs_slow_dist: 1.05
+    # Parameter 2D LiDAR Swept-Corridor Obstacle Avoidance (bodi fisik 0.57 x 0.50 m)
+    lidar_min_range: 0.14
+    lidar_max_range: 3.20
+    body_half_x: 0.305
+    body_half_y: 0.265
+    corridor_half_width: 0.31
+    obs_stop_dist: 0.58
+    obs_slow_dist: 1.15
+    side_pinch_dist: 0.32
+    target_mask_long: 0.62
+    target_mask_lat: 0.42
+    max_fov_deflection: 0.50
     obs_avoid_gain: 0.45
-    target_timeout: 0.80
+    target_timeout: 0.85
     rate: 20.0
     enabled: true
