@@ -13,6 +13,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import signal
 import socket
 import ssl
@@ -26,6 +27,7 @@ from urllib.parse import urlsplit
 
 import rclpy
 from action_msgs.msg import GoalStatus
+from action_msgs.srv import CancelGoal
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
@@ -96,6 +98,23 @@ DEFAULT_ROOMS = {
 
 EXTENSION_GET_HANDLERS = {}
 EXTENSION_POST_HANDLERS = {}
+
+# Skenario uji navigasi S1-S5 (identik dengan protokol Bab 3 / skrip CLI `uji`).
+# S5 berangkat dari R_MST_3_06 pada KEDUA mode agar rute dinamis setara (ceteris paribus).
+EXPERIMENT_ROOT = os.path.expanduser("~/ramabot_experiments")
+SENSOR_TAGS = {"2d": "RPLIDAR_A2M8", "4d": "UNITREE_L1"}
+SCENARIO_DEFS = {
+    "S1": {"label": "S1 · Home → R MST 3.03", "start": "Home", "legs": [("S1", "R_MST_3_03")]},
+    "S2": {"label": "S2 · Home → R MST 3.04", "start": "Home", "legs": [("S2", "R_MST_3_04")]},
+    "S3": {
+        "label": "S3 · Home → 3.03 → 3.05 → 3.06",
+        "start": "Home",
+        "legs": [("S3_1", "R_MST_3_03"), ("S3_2", "R_MST_3_05"), ("S3_3", "R_MST_3_06")],
+    },
+    "S4": {"label": "S4 · Home → R MST 3.06", "start": "Home", "legs": [("S4", "R_MST_3_06")]},
+    "S5": {"label": "S5 · 3.06 → 3.04 (pejalan kaki)", "start": "R_MST_3_06", "legs": [("S5", "R_MST_3_04")]},
+}
+SCENARIO_START_TOL_M = 0.60
 
 
 def _detect_local_ipv4s():
@@ -271,6 +290,7 @@ class RoomNavNode(Node):
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         self.nav_client = ActionClient(self, NavigateToPose, "navigate_to_pose")
+        self.nav_cancel_all_cli = self.create_client(CancelGoal, "navigate_to_pose/_action/cancel_goal")
         self.global_loc_client = self.create_client(Empty, "reinitialize_global_localization")
         self.cmd_vel_pub = self.create_publisher(Twist, "cmd_vel", 10)
         self.initialpose_pub = self.create_publisher(PoseWithCovarianceStamped, "initialpose", 10)
@@ -302,6 +322,14 @@ class RoomNavNode(Node):
         self.localizing_active = False
         self.client_locked = False
         self.switching_mode = False
+        self.scenario_active = False
+        self._scenario_cancel = threading.Event()
+        self._scenario_proc = None
+        self._scenario_goal_handle = None
+        self.scenario_status = {
+            "active": False, "code": "-", "rep": 0, "reps": 0, "leg": "-",
+            "phase": "Siap", "session_dir": "-", "results": [],
+        }
         self._stack_generation = 0
         self._bringup_proc = None
         self._nav2_proc = None
@@ -616,7 +644,7 @@ class RoomNavNode(Node):
         with self.lock:
             if self.switching_mode:
                 return False, "Proses pergantian mode sedang berjalan, mohon tunggu."
-            if self.localizing_active or self.goal_pending or self.active_goal_handle:
+            if self.localizing_active or self.goal_pending or self.active_goal_handle or self.scenario_active:
                 return False, "Hentikan navigasi aktif terlebih dahulu sebelum mengganti mode sensor."
             self.switching_mode = True
             self.active_mode = new_mode
@@ -829,6 +857,7 @@ class RoomNavNode(Node):
             locked = self.client_locked
             mode = self.active_mode
             switching = self.switching_mode
+            scenario = json.loads(json.dumps(self.scenario_status))
         return {
             "user": username,
             "hostname": f"{socket.gethostname()}.local",
@@ -843,6 +872,8 @@ class RoomNavNode(Node):
             "client_locked": locked,
             "vision": dict(self.vision_stats),
             "vision_tuning": dict(self.vision_tuning),
+            "scenario": scenario,
+            "scenario_defs": {k: v["label"] for k, v in SCENARIO_DEFS.items()},
         }
 
     def set_client_lock(self, locked):
@@ -877,7 +908,8 @@ class RoomNavNode(Node):
         with self.lock:
             if self.active_mode != "2d":
                 return False, "Reinitialize AMCL hanya tersedia pada Mode 2D LiDAR."
-            if self.switching_mode or self.localizing_active or self.goal_pending or self.active_goal_handle:
+            if self.switching_mode or self.localizing_active or self.goal_pending or self.active_goal_handle \
+                    or self.scenario_active:
                 return False, "Hentikan proses navigasi aktif sebelum lokalisasi."
             if go_home and not self.waypoints.get("Home", {}).get("calibrated", False):
                 return False, "Waypoint Home belum dikalibrasi."
@@ -963,7 +995,7 @@ class RoomNavNode(Node):
                 return False, "Sistem sedang beralih mode sensor, tunggu beberapa detik."
             if source == "CLIENT" and self.client_locked:
                 return False, "Panel operator sedang dikunci oleh Administrator."
-            if self.localizing_active or self.goal_pending or self.active_goal_handle:
+            if self.localizing_active or self.goal_pending or self.active_goal_handle or self.scenario_active:
                 return False, "Robot sedang menjalankan tugas aktif."
             room = self.waypoints.get(room_id)
             if not room:
@@ -1038,6 +1070,10 @@ class RoomNavNode(Node):
         with self.lock:
             if source == "CLIENT" and self.client_locked:
                 return False, "Panel operator sedang dikunci oleh Administrator."
+            scenario_running = self.scenario_active
+        if scenario_running:
+            return self.stop_scenario()
+        with self.lock:
             is_vision = (self.active_mode == "vision")
             was_localizing = self.localizing_active
             self.localizing_active = False
@@ -1054,6 +1090,269 @@ class RoomNavNode(Node):
                 self.nav_status.update({"state": "CANCELED", "message": "Lokalisasi dihentikan."})
             return True, "Lokalisasi dihentikan."
         return False, "Tidak ada pergerakan aktif."
+
+    # ------------------------------------------------------------------
+    # Skenario uji otomatis S1-S5 (tombol demonstrasi / rerun eksperimen)
+    # ------------------------------------------------------------------
+    def _set_scenario(self, **kw):
+        with self.lock:
+            self.scenario_status.update(kw)
+
+    def start_scenario(self, code, reps=1, record_bag=False):
+        code = str(code).upper().strip()
+        if code not in SCENARIO_DEFS:
+            return False, "Kode skenario harus S1, S2, S3, S4, atau S5."
+        try:
+            reps = int(reps)
+        except (TypeError, ValueError):
+            return False, "Jumlah replikasi tidak valid."
+        if not 1 <= reps <= 10:
+            return False, "Jumlah replikasi harus 1-10."
+        spec = SCENARIO_DEFS[code]
+        with self.lock:
+            mode = self.active_mode
+            if mode not in SENSOR_TAGS:
+                return False, "Skenario S1-S5 hanya untuk Mode 2D atau Mode 4D LiDAR."
+            if self.switching_mode:
+                return False, "Sistem sedang beralih mode sensor, tunggu beberapa detik."
+            if self.scenario_active or self.localizing_active or self.goal_pending or self.active_goal_handle:
+                return False, "Robot sedang menjalankan tugas aktif."
+            needed = [spec["start"]] + [target for _, target in spec["legs"]]
+            for room_id in needed:
+                if not self.waypoints.get(room_id, {}).get("calibrated", False):
+                    return False, f"Waypoint {room_id} ({mode.upper()}) belum dikalibrasi."
+            self.scenario_active = True
+            self._scenario_cancel.clear()
+            session_dir = os.path.join(EXPERIMENT_ROOT, f"sesi_{time.strftime('%Y%m%d')}")
+            self.scenario_status = {
+                "active": True, "code": code, "rep": 0, "reps": reps, "leg": "-",
+                "phase": "Menyiapkan sesi...", "session_dir": session_dir,
+                "results": list(self.scenario_status.get("results", []))[-15:],
+            }
+        threading.Thread(
+            target=self._scenario_worker,
+            args=(code, reps, bool(record_bag), mode, session_dir),
+            daemon=True,
+        ).start()
+        return True, f"Skenario {code} ({mode.upper()}, {reps}x) dimulai. Data: {session_dir}"
+
+    def _snapshot_session_config(self, session_dir, mode):
+        snap_dir = os.path.join(session_dir, "config_snapshot")
+        try:
+            os.makedirs(snap_dir, exist_ok=True)
+            from ament_index_python.packages import get_package_share_directory
+            cfg_dir = os.path.join(get_package_share_directory("rama_navigation"), "config")
+            for name in ("nav2_params.yaml", "nav2_params_3d.yaml"):
+                src = os.path.join(cfg_dir, name)
+                if os.path.isfile(src):
+                    shutil.copy2(src, os.path.join(snap_dir, name))
+            wp_src = MODE_CONFIGS[mode]["waypoint_file"]
+            if os.path.isfile(wp_src):
+                shutil.copy2(wp_src, os.path.join(snap_dir, os.path.basename(wp_src)))
+            commit = "-"
+            try:
+                commit = subprocess.check_output(
+                    ["git", "-C", os.path.expanduser("~/rama_nav_ws/src/rama_navigation"),
+                     "rev-parse", "--short", "HEAD"], text=True, timeout=3.0,
+                ).strip()
+            except Exception:
+                pass
+            with open(os.path.join(snap_dir, "git_commit.txt"), "w", encoding="utf-8") as f:
+                f.write(f"{commit}\n{time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        except Exception as exc:
+            self.get_logger().warning(f"Snapshot konfigurasi sesi gagal: {exc}")
+
+    def _distance_to_room(self, room_id):
+        pose = self.get_current_pose()
+        with self.lock:
+            room = self.waypoints.get(room_id, {})
+        if not pose.get("valid") or "x" not in room:
+            return 999.0
+        return math.hypot(float(room["x"]) - pose["x"], float(room["y"]) - pose["y"])
+
+    def _nav_goal_blocking(self, room_id):
+        """Kirim goal Nav2 (tidak dicatat sebagai trial) dan tunggu hasilnya."""
+        with self.lock:
+            room = dict(self.waypoints.get(room_id) or {})
+        if not room.get("calibrated", False):
+            return "INVALID"
+        if not self.nav_client.wait_for_server(timeout_sec=5.0):
+            return "NO_SERVER"
+        goal = NavigateToPose.Goal()
+        goal.pose = PoseStamped()
+        goal.pose.header.frame_id = "map"
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        goal.pose.pose.position.x = float(room["x"])
+        goal.pose.pose.position.y = float(room["y"])
+        goal.pose.pose.orientation.z = float(room["qz"])
+        goal.pose.pose.orientation.w = float(room["qw"])
+        done = threading.Event()
+        box = {"status": "CANCELED"}
+        names = {
+            GoalStatus.STATUS_SUCCEEDED: "SUCCEEDED",
+            GoalStatus.STATUS_ABORTED: "ABORTED",
+            GoalStatus.STATUS_CANCELED: "CANCELED",
+        }
+
+        def on_result(res_future):
+            try:
+                box["status"] = names.get(res_future.result().status, "ABORTED")
+            except Exception:
+                box["status"] = "ABORTED"
+            done.set()
+
+        def on_response(fut):
+            try:
+                handle = fut.result()
+            except Exception:
+                box["status"] = "ERROR"
+                done.set()
+                return
+            if not handle.accepted:
+                box["status"] = "REJECTED"
+                done.set()
+                return
+            with self.lock:
+                self._scenario_goal_handle = handle
+            handle.get_result_async().add_done_callback(on_result)
+
+        self.nav_client.send_goal_async(goal, feedback_callback=self._feedback_cb).add_done_callback(on_response)
+        while not done.wait(0.2):
+            if self._scenario_cancel.is_set():
+                with self.lock:
+                    handle = self._scenario_goal_handle
+                if handle:
+                    handle.cancel_goal_async()
+                done.wait(5.0)
+                break
+        with self.lock:
+            self._scenario_goal_handle = None
+        return box["status"]
+
+    def _run_logger_leg(self, sensor, leg_code, trial, target, record_bag, session_dir, waypoint_file):
+        cmd = [
+            "ros2", "run", "rama_navigation", "run_experiment_logger.py",
+            "--sensor", sensor, "--scenario", leg_code, "--trial", str(trial),
+            "--target", target, "--out-dir", session_dir, "--waypoints", waypoint_file,
+        ]
+        if not record_bag:
+            cmd.append("--no-bag")
+        env = dict(os.environ, PYTHONUNBUFFERED="1")
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            bufsize=1, start_new_session=True, env=env,
+        )
+        with self.lock:
+            self._scenario_proc = proc
+        result = None
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                if line.startswith("RESULT_JSON "):
+                    try:
+                        result = json.loads(line[len("RESULT_JSON "):])
+                    except json.JSONDecodeError:
+                        pass
+                elif "[MULAI]" in line or "PERINGATAN" in line:
+                    self.get_logger().info(f"[SKENARIO] {line[-160:]}")
+            proc.wait(timeout=10.0)
+        except Exception as exc:
+            self.get_logger().warning(f"Logger skenario berhenti: {exc}")
+        finally:
+            with self.lock:
+                self._scenario_proc = None
+        return result
+
+    def _scenario_worker(self, code, reps, record_bag, mode, session_dir):
+        spec = SCENARIO_DEFS[code]
+        sensor = SENSOR_TAGS[mode]
+        waypoint_file = MODE_CONFIGS[mode]["waypoint_file"]
+        final_state, final_msg = "ARRIVED", f"Skenario {code} selesai ({reps}x)."
+        try:
+            self._snapshot_session_config(session_dir, mode)
+            for rep in range(1, reps + 1):
+                if self._scenario_cancel.is_set():
+                    break
+                # 1. Pastikan robot berada di titik awal skenario (tidak dicatat sebagai trial)
+                if self._distance_to_room(spec["start"]) > SCENARIO_START_TOL_M:
+                    self._set_scenario(rep=rep, leg="-", phase=f"Menuju titik awal {spec['start']}...")
+                    with self.lock:
+                        self.nav_status.update({
+                            "state": "NAVIGATING", "target_room": spec["start"],
+                            "message": f"[{code}] Menuju titik awal {spec['start']} (tidak direkam).",
+                        })
+                    status = self._nav_goal_blocking(spec["start"])
+                    if status != "SUCCEEDED":
+                        final_state, final_msg = "ABORTED", f"[{code}] Gagal mencapai titik awal ({status})."
+                        break
+                self._set_scenario(rep=rep, phase="Stabilisasi lokalisasi 3 detik...")
+                if self._scenario_cancel.wait(3.0):
+                    break
+                # 2. Jalankan seluruh segmen skenario dengan logger eksperimen resmi
+                for idx, (leg_code, target) in enumerate(spec["legs"], start=1):
+                    if self._scenario_cancel.is_set():
+                        break
+                    leg_txt = f"{leg_code} → {target} ({idx}/{len(spec['legs'])})"
+                    self._set_scenario(rep=rep, leg=leg_txt, phase=f"Replikasi {rep}/{reps}: {leg_txt}")
+                    with self.lock:
+                        self.nav_status.update({
+                            "state": "NAVIGATING", "target_room": target, "distance_remaining": 0.0,
+                            "message": f"[{code} {rep}/{reps}] Segmen {leg_txt} sedang direkam.",
+                        })
+                    res = self._run_logger_leg(sensor, leg_code, rep, target, record_bag, session_dir, waypoint_file)
+                    if res is None:
+                        if not self._scenario_cancel.is_set():
+                            final_state, final_msg = "ABORTED", f"[{code}] Logger segmen {leg_code} gagal (cek log)."
+                        break
+                    with self.lock:
+                        self.scenario_status["results"] = (self.scenario_status["results"] + [res])[-15:]
+                    if res.get("status") != "SUCCEEDED":
+                        final_state, final_msg = "ABORTED", f"[{code} {rep}/{reps}] Segmen {leg_code} {res.get('status')}."
+                        break
+                    if idx < len(spec["legs"]) and self._scenario_cancel.wait(2.0):
+                        break
+                if final_state != "ARRIVED" or self._scenario_cancel.is_set():
+                    break
+            if self._scenario_cancel.is_set():
+                final_state, final_msg = "CANCELED", f"Skenario {code} dihentikan operator."
+        except Exception as exc:
+            final_state, final_msg = "ABORTED", f"Skenario {code} error: {exc}"
+            self.get_logger().error(final_msg)
+        finally:
+            self._publish_zero_vel()
+            with self.lock:
+                self.scenario_active = False
+                self.scenario_status.update({"active": False, "phase": final_msg, "leg": "-"})
+                self.nav_status.update({"state": final_state, "message": final_msg, "distance_remaining": 0.0})
+
+    def stop_scenario(self):
+        with self.lock:
+            if not self.scenario_active:
+                return False, "Tidak ada skenario yang berjalan."
+            proc = self._scenario_proc
+            handle = self._scenario_goal_handle
+        self._scenario_cancel.set()
+        if proc and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGINT)
+            except Exception:
+                pass
+        if handle:
+            handle.cancel_goal_async()
+        if self.nav_cancel_all_cli.wait_for_service(timeout_sec=1.0):
+            self.nav_cancel_all_cli.call_async(CancelGoal.Request())
+        self._publish_zero_vel()
+
+        def force_kill(p):
+            time.sleep(4.0)
+            if p and p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGTERM)
+                except Exception:
+                    pass
+
+        threading.Thread(target=force_kill, args=(proc,), daemon=True).start()
+        return True, "Perintah henti skenario dikirim (goal Nav2 dibatalkan, roda dihentikan)."
 
     def shutdown_jetson(self):
         self.cancel_navigation(source="ADMIN")
@@ -1344,6 +1643,17 @@ ADMIN_HTML = """<!doctype html>
   .btn-go{background:var(--green);color:#052e16}
   .btn-go:disabled{background:#334155;color:#64748b;cursor:not-allowed}
   #notice{font-size:.85rem;color:var(--sky);min-height:1.3em;margin-top:12px;font-weight:600}
+  .scen-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;margin:10px 0}
+  .btn-scen{background:#1e3a8a;color:#e0e7ff;border:1px solid #3b82f6;text-align:left;line-height:1.3}
+  .btn-scen b{display:block;font-size:1rem;color:#fff}
+  .scen-opts{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:.8rem;color:#cbd5e1}
+  .scen-opts select{padding:6px 10px;font-size:.8rem}
+  .scen-opts input[type=checkbox]{width:auto;margin:0 4px 0 0}
+  #scenStatus{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.8rem;color:#fde68a;margin-top:10px;line-height:1.5}
+  .scen-table{width:100%;border-collapse:collapse;margin-top:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.74rem}
+  .scen-table th,.scen-table td{border-bottom:1px solid var(--border);padding:4px 6px;text-align:right}
+  .scen-table th:first-child,.scen-table td:first-child{text-align:left}
+  .ok{color:#34d399}.bad{color:#f87171}
 </style>
 </head>
 <body>
@@ -1381,6 +1691,28 @@ ADMIN_HTML = """<!doctype html>
       <button class="btn-red" onclick="cancelMove()">Hentikan Robot</button>
       <button class="btn-dark-red" onclick="shutdown()">Shutdown Jetson</button>
     </div>
+  </section>
+
+  <section class="panel" id="scenarioPanel">
+    <div class="status-line" style="color:var(--amber)">Skenario Uji Otomatis S1&ndash;S5 (Mode 2D / 4D)</div>
+    <div style="font-size:.78rem;color:var(--muted)">Robot otomatis menuju titik awal, lalu tiap segmen direkam oleh <code>run_experiment_logger.py</code> (metrik identik Bab 3). Data tersimpan terpisah di <code>~/ramabot_experiments/sesi_YYYYMMDD/</code> sehingga data skripsi lama tidak tertimpa. Tombol <b>Hentikan Robot</b> juga menghentikan skenario.</div>
+    <div class="scen-grid" id="scenGrid"></div>
+    <div class="scen-opts">
+      <label>Replikasi
+        <select id="scenReps">
+          <option value="1">1x (Demonstrasi)</option>
+          <option value="3">3x</option>
+          <option value="5">5x (Protokol Skripsi)</option>
+        </select>
+      </label>
+      <label><input type="checkbox" id="scenBag">Rekam rosbag2</label>
+      <button class="btn-red" id="scenStopBtn" onclick="stopScenario()">Hentikan Skenario</button>
+    </div>
+    <div id="scenStatus">Siap.</div>
+    <table class="scen-table">
+      <thead><tr><th>Segmen</th><th>Trial</th><th>Status</th><th>Waktu (s)</th><th>Jarak (m)</th><th>v (m/s)</th><th>Jerk</th><th>e_pos (cm)</th><th>e_yaw (&deg;)</th></tr></thead>
+      <tbody id="scenRows"><tr><td colspan="9" style="text-align:center;color:#64748b">Belum ada hasil pada sesi ini.</td></tr></tbody>
+    </table>
   </section>
 
   <section class="panel" id="visionAdminPanel" style="display:none">
@@ -1452,6 +1784,7 @@ async function refresh(){
     const isVis=currentMode==='vision';
     document.getElementById('visionAdminPanel').style.display=isVis?'block':'none';
     roomsEl.style.display=isVis?'none':'grid';
+    renderScenario(d,isVis);
     homeBtn.disabled=isVis||Boolean(d.switching_mode);
     if(isVis){
       const v=d.vision||{};
@@ -1542,6 +1875,52 @@ function localize(){if(confirm('AMCL akan menyebar ulang partikel estimasi posis
 function navigate(room_id){post('/api/admin/navigate',{room_id});}
 function saveWaypoint(room_id,label){post('/api/admin/save_waypoint',{room_id,label});}
 function cancelMove(){post('/api/admin/cancel');}
+function renderScenario(d,isVis){
+  const panel=document.getElementById('scenarioPanel');
+  panel.style.display=isVis?'none':'block';
+  if(isVis)return;
+  const s=d.scenario||{},defs=d.scenario_defs||{};
+  const grid=document.getElementById('scenGrid');
+  if(grid.children.length===0){
+    for(const [code,label] of Object.entries(defs)){
+      const b=document.createElement('button');
+      b.className='btn-scen';b.dataset.code=code;
+      const parts=label.split(' \u00b7 ');
+      b.innerHTML='<b></b><span></span>';
+      b.querySelector('b').textContent=parts[0]||code;
+      b.querySelector('span').textContent=parts[1]||'';
+      b.addEventListener('click',()=>runScenario(code,label));
+      grid.append(b);
+    }
+  }
+  const busy=Boolean(s.active)||Boolean(d.switching_mode);
+  for(const b of grid.children){b.disabled=busy;}
+  document.getElementById('scenStopBtn').disabled=!s.active;
+  document.getElementById('scenStatus').textContent=s.active
+    ?`[${s.code}] Replikasi ${s.rep}/${s.reps} \u2014 ${s.phase}`
+    :`${s.phase||'Siap.'}  |  Folder sesi: ${s.session_dir||'-'}`;
+  const rows=document.getElementById('scenRows');
+  const res=(s.results||[]).slice().reverse();
+  if(res.length){
+    rows.innerHTML='';
+    for(const r of res){
+      const tr=document.createElement('tr');
+      const ok=r.status==='SUCCEEDED';
+      const cells=[r.scenario,r.trial,r.status,r.travel_time_s,r.path_length_m,r.avg_linear_vel_mps,r.rms_jerk_odom_mps3,
+        (Number(r.pos_error_m)*100).toFixed(1),r.yaw_err_deg];
+      cells.forEach((v,i)=>{const td=document.createElement('td');td.textContent=(v===undefined?'-':v);if(i===2)td.className=ok?'ok':'bad';tr.append(td);});
+      rows.append(tr);
+    }
+  }
+}
+function runScenario(code,label){
+  const reps=parseInt(document.getElementById('scenReps').value,10);
+  const bag=document.getElementById('scenBag').checked;
+  const modeTxt=modeSel.options[modeSel.selectedIndex].text;
+  if(!confirm(`Jalankan ${label} sebanyak ${reps}x pada ${modeTxt}?\nPastikan jalur aman dan E-STOP siaga.`))return;
+  post('/api/admin/run_scenario',{scenario:code,reps,record_bag:bag});
+}
+function stopScenario(){post('/api/admin/stop_scenario');}
 function shutdown(){if(confirm('Matikan daya NVIDIA Jetson Xavier NX sekarang?'))post('/api/admin/shutdown');}
 async function logout(){await request('/api/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});location.href='/login';}
 refresh();setInterval(refresh,2000);
@@ -1738,6 +2117,12 @@ def make_handler(ros_node, auth_mgr, secure_cookie):
                     ok, message = ros_node.cancel_navigation(source="ADMIN")
                 elif path == "/api/admin/shutdown":
                     ok, message = ros_node.shutdown_jetson()
+                elif path == "/api/admin/run_scenario":
+                    ok, message = ros_node.start_scenario(
+                        body.get("scenario", ""), body.get("reps", 1), bool(body.get("record_bag", False))
+                    )
+                elif path == "/api/admin/stop_scenario":
+                    ok, message = ros_node.stop_scenario()
                 else:
                     self._json({"ok": False, "message": "Rute tidak ditemukan."}, 404)
                     return
