@@ -72,7 +72,7 @@ class CrowdDetectorNode(Node):
         self.max_height = float(p('max_height', 1.85).value)
         self.depth_scale = float(p('depth_scale', 1.0).value)
         self.depth_offset = float(p('depth_offset', 0.0).value)
-        self.debug_max_hz = float(p('debug_max_hz', 12.0).value)
+        self.debug_max_hz = float(p('debug_max_hz', 20.0).value)
         self.shield_max_hz = float(p('shield_max_hz', 5.0).value)
 
         self.tracker = CrowdTracker(
@@ -111,8 +111,10 @@ class CrowdDetectorNode(Node):
         self._frame_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._cnn_lock = threading.Lock()
+        self._debug_lock = threading.Lock()
         self._track_event = threading.Event()
         self._cnn_event = threading.Event()
+        self._debug_event = threading.Event()
         self._running = True
 
         self._raw_color_msg = None
@@ -120,6 +122,8 @@ class CrowdDetectorNode(Node):
         self._cnn_input_frame = None
         self._cnn_input_seq = 0
         self._frame_seq = 0
+        self._debug_frame = None
+        self._debug_header = None
 
         self._pending_cnn_dets = None
         self._infer_ms = 0.0
@@ -168,8 +172,10 @@ class CrowdDetectorNode(Node):
 
         self._cnn_thread = threading.Thread(target=self._cnn_worker_loop, daemon=True)
         self._track_thread = threading.Thread(target=self._track_worker_loop, daemon=True)
+        self._debug_thread = threading.Thread(target=self._debug_encode_worker_loop, daemon=True)
         self._cnn_thread.start()
         self._track_thread.start()
+        self._debug_thread.start()
 
         self.get_logger().info(
             f'CrowdDetectorNode 30Hz High-Response aktif | backend={self.backend.backend_name}'
@@ -179,7 +185,8 @@ class CrowdDetectorNode(Node):
         self._running = False
         self._track_event.set()
         self._cnn_event.set()
-        for th in (self._track_thread, self._cnn_thread):
+        self._debug_event.set()
+        for th in (self._track_thread, self._cnn_thread, self._debug_thread):
             if th.is_alive():
                 th.join(timeout=1.0)
 
@@ -507,6 +514,7 @@ class CrowdDetectorNode(Node):
             self.pub_markers.publish(arr)
 
     def _publish_debug(self, frame, header, res, target_id, state, infer_ms, clr):
+        frame = frame.copy()
         tracks = res['tracks']
         parked_ids = res['parked_ids']
         idle_s = res['idle_s']
@@ -561,11 +569,33 @@ class CrowdDetectorNode(Node):
             frame, l_txt,
             (6, 31), cv2.FONT_HERSHEY_SIMPLEX, 0.40, l_col, 1, cv2.LINE_AA
         )
-        ok, enc = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
-        if ok:
-            out = CompressedImage()
-            out.header, out.format, out.data = header, 'jpeg', enc.tobytes()
-            self.pub_debug.publish(out)
+
+        with self._debug_lock:
+            self._debug_frame = frame
+            self._debug_header = header
+            self._debug_event.set()
+
+    def _debug_encode_worker_loop(self):
+        while self._running and rclpy.ok():
+            self._debug_event.wait()
+            if not self._running or not rclpy.ok():
+                break
+            with self._debug_lock:
+                frame = self._debug_frame
+                header = self._debug_header
+                self._debug_frame = None
+                self._debug_header = None
+                self._debug_event.clear()
+            if frame is None:
+                continue
+
+            ok, enc = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
+            if ok:
+                out = CompressedImage()
+                out.header, out.format, out.data = header, 'jpeg', enc.tobytes()
+                self.pub_debug.publish(out)
+            else:
+                self.get_logger().warn('Gagal meng-encode debug image.', throttle_duration_sec=5.0)
 
 
 def main(args=None):
