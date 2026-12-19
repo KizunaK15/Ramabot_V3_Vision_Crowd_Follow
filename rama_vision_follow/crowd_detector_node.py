@@ -514,26 +514,6 @@ class CrowdDetectorNode(Node):
         idle_lim = self.tracker.idle_release_timeout
         blk_lim = self.tracker.blocked_release_timeout
 
-        def draw_box_label(text, color, x, y, h, scale, thickness):
-            font = cv2.FONT_HERSHEY_SIMPLEX
-            (text_w, text_h), baseline = cv2.getTextSize(text, font, scale, thickness)
-            label_y = y - 6
-            if label_y - text_h - 4 < 40:
-                label_y = y + h + text_h + 6
-            if label_y + baseline + 2 >= frame.shape[0]:
-                label_y = y - 6
-            label_x = max(4, x)
-            cv2.rectangle(
-                frame,
-                (label_x, label_y - text_h - 4),
-                (label_x + text_w + 8, label_y + baseline + 2),
-                (15, 20, 28),
-                -1,
-            )
-            cv2.putText(
-                frame, text, (label_x + 4, label_y), font, scale, color, thickness, cv2.LINE_AA
-            )
-
         for tr in tracks:
             if tr.misses > 0:
                 continue
@@ -548,21 +528,21 @@ class CrowdDetectorNode(Node):
                     tag += f' [BLK {blocked_s:.0f}/{blk_lim:.0f}s]'
                 elif idle_s >= 2.0 and idle_lim > 0:
                     tag += f' [IDLE {idle_s:.0f}/{idle_lim:.0f}s]'
-                draw_box_label(
-                    f'{state} #{tr.track_id} | D435 [m]: {tr.rx:.2f}{tag}',
-                    col, x, y, h, 0.45, 2
+                cv2.putText(
+                    frame, f'{state} #{tr.track_id} {tr.rx:.2f}m{tag}',
+                    (max(4, x), max(46, y - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 2
                 )
             elif tr.track_id in parked_ids:
                 cv2.rectangle(frame, (x, y), (x + w, y + h), (180, 140, 90), 1)
-                draw_box_label(
-                    f'PARKED #{tr.track_id} | D435 [m]: {tr.rx:.2f}',
-                    (210, 175, 115), x, y, h, 0.40, 1
+                cv2.putText(
+                    frame, f'PARKED #{tr.track_id} {tr.rx:.2f}m',
+                    (max(4, x), max(46, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (210, 175, 115), 1
                 )
             else:
                 cv2.rectangle(frame, (x, y), (x + w, y + h), (160, 160, 160), 1)
-                draw_box_label(
-                    f'CROWD #{tr.track_id} | D435 [m]: {tr.rx:.2f}',
-                    (190, 190, 190), x, y, h, 0.40, 1
+                cv2.putText(
+                    frame, f'CROWD #{tr.track_id} {tr.rx:.2f}m',
+                    (max(4, x), max(46, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (190, 190, 190), 1
                 )
 
         cv2.rectangle(frame, (0, 0), (frame.shape[1], 36), (15, 20, 28), -1)
