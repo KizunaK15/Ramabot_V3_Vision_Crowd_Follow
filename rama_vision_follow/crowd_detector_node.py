@@ -529,20 +529,20 @@ class CrowdDetectorNode(Node):
                 elif idle_s >= 2.0 and idle_lim > 0:
                     tag += f' [IDLE {idle_s:.0f}/{idle_lim:.0f}s]'
                 cv2.putText(
-                    frame, f'{state} #{tr.track_id} {tr.rx:.2f}m{tag}',
-                    (max(4, x), max(46, y - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 2
+                    frame, f'{state} #{tr.track_id} | D435 [m]: {tr.rx:.2f}{tag}',
+                    (max(4, x), max(46, y + h - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 2
                 )
             elif tr.track_id in parked_ids:
                 cv2.rectangle(frame, (x, y), (x + w, y + h), (180, 140, 90), 1)
                 cv2.putText(
-                    frame, f'PARKED #{tr.track_id} {tr.rx:.2f}m',
-                    (max(4, x), max(46, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (210, 175, 115), 1
+                    frame, f'PARKED #{tr.track_id} | D435 [m]: {tr.rx:.2f}',
+                    (max(4, x), max(46, y + h - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (210, 175, 115), 1
                 )
             else:
                 cv2.rectangle(frame, (x, y), (x + w, y + h), (160, 160, 160), 1)
                 cv2.putText(
-                    frame, f'CROWD #{tr.track_id} {tr.rx:.2f}m',
-                    (max(4, x), max(46, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (190, 190, 190), 1
+                    frame, f'CROWD #{tr.track_id} | D435 [m]: {tr.rx:.2f}',
+                    (max(4, x), max(46, y + h - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (190, 190, 190), 1
                 )
 
         cv2.rectangle(frame, (0, 0), (frame.shape[1], 36), (15, 20, 28), -1)
