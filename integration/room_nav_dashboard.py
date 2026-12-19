@@ -310,6 +310,7 @@ class RoomNavNode(Node):
         self.follower_param_cli = self.create_client(SetParameters, "/safe_follower/set_parameters")
         self.detector_param_cli = self.create_client(SetParameters, "/crowd_detector/set_parameters")
         self.lock = threading.RLock()
+        self.vision_cv = threading.Condition(self.lock)
         self.vision_stats = {}
         self._vision_jpeg = None
         self._vision_jpeg_ts = 0.0
@@ -449,15 +450,28 @@ class RoomNavNode(Node):
                 })
 
     def _vision_img_cb(self, msg):
-        with self.lock:
+        with self.vision_cv:
             self._vision_jpeg = bytes(msg.data)
             self._vision_jpeg_ts = time.monotonic()
+            self.vision_cv.notify_all()
 
     def get_vision_jpeg(self):
         with self.lock:
             if self._vision_jpeg and (time.monotonic() - self._vision_jpeg_ts) < 5.0:
                 return self._vision_jpeg
         return None
+
+    def wait_for_vision_jpeg(self, after_ts, timeout_sec=1.0):
+        deadline = time.monotonic() + timeout_sec
+        with self.vision_cv:
+            while self._vision_jpeg_ts <= after_ts:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return None, self._vision_jpeg_ts
+                self.vision_cv.wait(timeout=remaining)
+            if self._vision_jpeg and (time.monotonic() - self._vision_jpeg_ts) < 5.0:
+                return self._vision_jpeg, self._vision_jpeg_ts
+            return None, self._vision_jpeg_ts
 
     @staticmethod
     def _call_client_sync(client, request, timeout_sec=1.5):
@@ -1529,6 +1543,24 @@ async function request(url,options={}){
   return r.json();
 }
 
+function setVisionStream(imgId, enabled){
+  const img=document.getElementById(imgId);
+  if(!img)return;
+  if(!enabled){
+    img.onerror=null;
+    img.dataset.streaming='0';
+    img.removeAttribute('src');
+    return;
+  }
+  if(img.dataset.streaming==='1')return;
+  img.dataset.streaming='1';
+  img.onerror=()=>{
+    img.dataset.streaming='0';
+    if(img.offsetParent!==null)setTimeout(()=>setVisionStream(imgId,true),1000);
+  };
+  img.src='/api/vision/stream.mjpg';
+}
+
 async function refresh(){
   try{
     const d=await request('/api/client/state');
@@ -1545,9 +1577,9 @@ async function refresh(){
     document.getElementById('visionClientBox').style.display=isVis?'block':'none';
     document.getElementById('roomsHeading').style.display=isVis?'none':'block';
     roomsEl.style.display=isVis?'none':'grid';
+    setVisionStream('visImgClient',isVis);
     if(isVis){
       const v=d.vision||{};
-      document.getElementById('visImgClient').src='/api/vision/frame.jpg?t='+Date.now();
       document.getElementById('visClientMeta').innerHTML=
         `Status Lock: <strong>${v.state||'-'}</strong> (ID #${v.target_id||0})<br>`+
         `Kerumunan: <strong>${v.crowd||0}</strong> orang · FPS: <strong>${v.fps||0}</strong><br>`+
@@ -1769,6 +1801,23 @@ async function request(url,options={}){
   if(r.status===401){location.href='/login';throw Error('Sesi berakhir');}
   return r.json();
 }
+function setVisionStream(imgId, enabled){
+  const img=document.getElementById(imgId);
+  if(!img)return;
+  if(!enabled){
+    img.onerror=null;
+    img.dataset.streaming='0';
+    img.removeAttribute('src');
+    return;
+  }
+  if(img.dataset.streaming==='1')return;
+  img.dataset.streaming='1';
+  img.onerror=()=>{
+    img.dataset.streaming='0';
+    if(img.offsetParent!==null)setTimeout(()=>setVisionStream(imgId,true),1000);
+  };
+  img.src='/api/vision/stream.mjpg';
+}
 async function refresh(){
   try{
     const d=await request('/api/admin/state');
@@ -1784,6 +1833,7 @@ async function refresh(){
     const isVis=currentMode==='vision';
     document.getElementById('visionAdminPanel').style.display=isVis?'block':'none';
     roomsEl.style.display=isVis?'none':'grid';
+    setVisionStream('visImgAdmin',isVis);
     renderScenario(d,isVis);
     homeBtn.disabled=isVis||Boolean(d.switching_mode);
     if(isVis){
@@ -1791,7 +1841,6 @@ async function refresh(){
       document.getElementById('hudLocLabel').textContent='Persepsi D435';
       document.getElementById('hudCov').textContent=v.fps?`${v.fps} FPS (${v.infer_ms||0}ms)`:'MENUNGGU D435';
       amclBtn.disabled=true;
-      document.getElementById('visImgAdmin').src='/api/vision/frame.jpg?t='+Date.now();
       document.getElementById('visAdminMeta').textContent=
         `Event: ${v.event||'-'} | Idle: ${v.idle_s||0}s | Crowd: ${v.crowd||0} | `+
         `LiDAR L:${v.lidar_l??'-'} C:${v.lidar_c??'-'} R:${v.lidar_r??'-'} m | D435 C:${v.clr_c??'-'} m`;
@@ -1993,6 +2042,37 @@ def make_handler(ros_node, auth_mgr, secure_cookie):
             parsed = urlsplit(origin)
             return parsed.scheme in ("http", "https") and parsed.netloc == self.headers.get("Host")
 
+        def _stream_vision(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+
+            last_frame_ts = 0.0
+            while not self.close_connection:
+                session = self._session()
+                if not session or session["role"] not in {"operator", "admin"}:
+                    return
+
+                jpg, frame_ts = ros_node.wait_for_vision_jpeg(last_frame_ts)
+                last_frame_ts = max(last_frame_ts, frame_ts)
+                if jpg is None:
+                    continue
+
+                part = (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
+                    + jpg
+                    + b"\r\n"
+                )
+                try:
+                    self.wfile.write(part)
+                    self.wfile.flush()
+                except OSError:
+                    return
+
         def do_GET(self):
             path = urlsplit(self.path).path
             session = self._session()
@@ -2029,6 +2109,11 @@ def make_handler(ros_node, auth_mgr, secure_cookie):
                     self._send(jpg, "image/jpeg", status=200)
                 else:
                     self._send(b"", "text/plain", status=204)
+            elif path == "/api/vision/stream.mjpg":
+                ses = self._require_role({"operator", "admin"})
+                if not ses:
+                    return
+                self._stream_vision()
             elif path in EXTENSION_GET_HANDLERS:
                 if not self._require_role({"admin"}):
                     return
